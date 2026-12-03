@@ -76,7 +76,8 @@
     "express": "^4.21.2",
     "cors": "^2.8.5",
     "helmet": "^8.0.0",
-    "dotenv": "^16.4.7"
+    "dotenv": "^16.4.7",
+    "tsx": "^4.19.2"
   },
   "devDependencies": {
     "@tailwindcss/vite": "4.1.12",
@@ -90,7 +91,7 @@
     "typescript": "^5.7.0",
     "@types/express": "^5.0.0",
     "@types/cors": "^2.8.17",
-    "tsx": "^4.19.2"
+    
   },
   "peerDependencies": {
     "react": "18.3.1",
