@@ -1,0 +1,54 @@
+/* Shared finishing rules; page layouts remain in their existing utility classes. */
+@layer base {
+  body { -webkit-font-smoothing: antialiased; }
+  h1, h2, h3 { text-wrap: balance; letter-spacing: -0.025em; }
+  p { line-height: 1.65; overflow-wrap: anywhere; }
+  button, a, input, textarea, select { -webkit-tap-highlight-color: transparent; }
+  button:not(:disabled), a { cursor: pointer; }
+  button, input, select { min-height: 44px; }
+  button { min-width: 44px; }
+  button, a, input, textarea, select {
+    transition-duration: 180ms;
+    transition-property: background-color, border-color, box-shadow, color;
+  }
+  :is(button, a, input, textarea, select):focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 4px;
+  }
+  input::placeholder, textarea::placeholder { color: var(--muted-foreground); opacity: 1; }
+  svg { flex-shrink: 0; }
+}
+
+@layer components {
+  .app-shell .grid > *, .app-shell main, .app-shell main > * { min-width: 0; }
+  .app-shell main > div { max-width: 1440px; margin-inline: auto; }
+  .app-shell .bg-card.border {
+    box-shadow: 0 2px 6px rgb(0 0 0 / 3%), 0 10px 28px rgb(0 0 0 / 3%);
+  }
+  .app-shell .text-xs:not(span):not(svg) { font-size: 0.875rem; line-height: 1.55; }
+  .app-shell .text-xs p { font-size: 0.875rem; }
+  .app-shell .fixed.inset-0 > .bg-card { max-height: 90dvh; overflow-y: auto; }
+  .app-shell .font-mono { overflow-wrap: anywhere; }
+  .app-shell input:hover { border-color: var(--muted-foreground); }
+  .app-shell input:focus { background-color: var(--card); }
+  .app-shell [aria-current="page"] { box-shadow: 0 4px 12px rgb(0 102 255 / 18%); }
+}
+
+@media (max-width: 767px) {
+  .app-shell main .flex.items-center.justify-between,
+  .app-shell main .flex.items-center.gap-2 { flex-wrap: wrap; gap: 0.75rem; }
+  .app-shell main .p-8 { padding: 1.25rem; }
+  .app-shell main .p-6 { padding: 1rem; }
+  .app-shell main .text-3xl { font-size: 1.625rem; line-height: 1.25; }
+  .app-shell main .text-xl.font-mono { font-size: 1rem; }
+  .app-shell main .flex-1 { min-width: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
