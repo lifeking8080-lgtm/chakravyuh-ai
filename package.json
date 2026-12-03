@@ -91,7 +91,6 @@
     "typescript": "^5.7.0",
     "@types/express": "^5.0.0",
     "@types/cors": "^2.8.17"
-    
   },
   "peerDependencies": {
     "react": "18.3.1",
@@ -110,5 +109,6 @@
       "vite": "6.4.6"
     }
   },
-  "description": "Chakravyuh AI - Multi-Layer Cyber Defense System with Supabase Auth, PostgreSQL RLS, AES-256-GCM Vault Encryption, and deterministic security telemetry"
+  "description": "Chakravyuh AI - Multi-Layer Cyber Defense System with Supabase Auth, PostgreSQL RLS, AES-256-GCM Vault Encryption, and deterministic security telemetry",
+  "packageManager": "npm@10.9.2"
 }
