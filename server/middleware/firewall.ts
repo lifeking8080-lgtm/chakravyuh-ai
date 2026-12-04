@@ -1,5 +1,7 @@
 import type { Request, Response, NextFunction } from 'express';
 import { getSupabaseAdmin } from '../lib/supabaseAdmin.js';
+import { realtimeBus } from '../services/realtimeBus.js';
+import { evaluateApiTrafficEvent, recordAndBroadcastIdsAlert } from '../services/idsService.js';
 
 export interface FirewallRuleMatch {
   rule: string;
@@ -95,7 +97,9 @@ const ATTACK_SIGNATURES: Array<{
 ];
 
 export function extractClientIp(req: Request): string {
-  return (req.ip || req.socket?.remoteAddress || 'unknown')
+  const fwd = req.headers['x-forwarded-for'];
+  const firstFwd = typeof fwd === 'string' ? fwd.split(',')[0].trim() : '';
+  return (firstFwd || req.ip || req.socket?.remoteAddress || 'unknown')
     .replace(/^::ffff:/, '')
     .slice(0, 64);
 }
@@ -136,29 +140,45 @@ export async function recordFirewallEvent(params: {
   if (!admin) return;
 
   try {
-    await admin.from('firewall_events').insert({
-      user_id: params.userId || null,
-      source_ip: params.sourceIp,
-      method: params.method,
-      endpoint: params.endpoint,
-      rule_triggered: params.ruleTriggered,
-      action: params.action,
-      severity: params.severity,
-      payload_excerpt: params.payloadExcerpt ? sanitizeForLog(params.payloadExcerpt) : null,
-      user_agent: params.userAgent ? params.userAgent.slice(0, 200) : null,
-    });
+    const { data: fwRow } = await admin
+      .from('firewall_events')
+      .insert({
+        user_id: params.userId || null,
+        source_ip: params.sourceIp,
+        method: params.method,
+        endpoint: params.endpoint,
+        rule_triggered: params.ruleTriggered,
+        action: params.action,
+        severity: params.severity,
+        payload_excerpt: params.payloadExcerpt ? sanitizeForLog(params.payloadExcerpt) : null,
+        user_agent: params.userAgent ? params.userAgent.slice(0, 200) : null,
+      })
+      .select('*')
+      .single();
+
+    if (fwRow) {
+      realtimeBus.emitAdminEvent('firewall_event', fwRow as Record<string, unknown>);
+    }
 
     if (params.action !== 'allowed') {
-      await admin.from('security_events').insert({
-        user_id: params.userId || null,
-        layer: 'firewall',
-        event_type: params.ruleTriggered,
-        status: params.action === 'blocked' ? 'error' : 'warning',
-        severity: params.severity,
-        actor: params.sourceIp,
-        details: `Firewall ${params.action} ${params.method} ${params.endpoint} (rule: ${params.ruleTriggered})`,
-        ip_address: params.sourceIp,
-      });
+      const { data: secRow } = await admin
+        .from('security_events')
+        .insert({
+          user_id: params.userId || null,
+          layer: 'firewall',
+          event_type: params.ruleTriggered,
+          status: params.action === 'blocked' ? 'error' : 'warning',
+          severity: params.severity,
+          actor: params.sourceIp,
+          details: `Firewall ${params.action} ${params.method} ${params.endpoint} (rule: ${params.ruleTriggered})`,
+          ip_address: params.sourceIp,
+        })
+        .select('*')
+        .single();
+
+      if (secRow) {
+        realtimeBus.emitAdminEvent('security_event', secRow as Record<string, unknown>);
+      }
     }
   } catch {
     // Non-blocking audit logging
@@ -171,6 +191,17 @@ export async function firewallMiddleware(req: Request, res: Response, next: Next
   const method = req.method;
   const userAgent = req.headers['user-agent'] || 'unknown';
   const admin = getSupabaseAdmin();
+
+  res.on('finish', () => {
+    void evaluateApiTrafficEvent({
+      sourceIp,
+      method,
+      endpoint,
+      statusCode: res.statusCode,
+      userAgent,
+      userId: (req as { authUser?: { id?: string } }).authUser?.id || null,
+    });
+  });
 
   const lockdown = await getSystemLockdownState();
   if (lockdown.emergency_lockdown) {
@@ -247,35 +278,38 @@ export async function firewallMiddleware(req: Request, res: Response, next: Next
   }
 
   const now = Date.now();
+  const isStreamOrHealth = /^\/api\/(admin\/events\/stream|health)(\/|\?|$)/i.test(endpoint);
   const isSensitiveEndpoint = /\/(auth|login|probe|webauthn)(\/|\?|$)/i.test(endpoint);
-  const maxRequests = isSensitiveEndpoint ? 25 : 100;
+  const maxRequests = isSensitiveEndpoint ? 25 : 120;
   const windowMs = 60_000;
   const bucketKey = `${sourceIp}:${isSensitiveEndpoint ? 'sensitive' : 'general'}`;
   const bucket = rateBuckets.get(bucketKey);
 
-  if (!bucket || now - bucket.windowStart > windowMs) {
-    rateBuckets.set(bucketKey, { count: 1, windowStart: now });
-  } else {
-    bucket.count += 1;
-    if (bucket.count > maxRequests) {
-      const retryAfterSec = Math.ceil((bucket.windowStart + windowMs - now) / 1000);
-      await recordFirewallEvent({
-        sourceIp,
-        method,
-        endpoint,
-        ruleTriggered: 'FW_RATE_LIMIT_EXCEEDED',
-        action: 'throttled',
-        severity: 'medium',
-        payloadExcerpt: `Rate limit ${bucket.count}/${maxRequests} per 60s exceeded`,
-        userAgent,
-      });
-      res.setHeader('Retry-After', String(retryAfterSec));
-      res.status(429).json({
-        error: 'Rate limit exceeded. Request throttled by Chakravyuh AI Firewall.',
-        rule: 'FW_RATE_LIMIT_EXCEEDED',
-        retryAfterSeconds: retryAfterSec,
-      });
-      return;
+  if (!isStreamOrHealth) {
+    if (!bucket || now - bucket.windowStart > windowMs) {
+      rateBuckets.set(bucketKey, { count: 1, windowStart: now });
+    } else {
+      bucket.count += 1;
+      if (bucket.count > maxRequests) {
+        const retryAfterSec = Math.ceil((bucket.windowStart + windowMs - now) / 1000);
+        await recordFirewallEvent({
+          sourceIp,
+          method,
+          endpoint,
+          ruleTriggered: 'FW_RATE_LIMIT_EXCEEDED',
+          action: 'throttled',
+          severity: 'medium',
+          payloadExcerpt: `Rate limit ${bucket.count}/${maxRequests} per 60s exceeded`,
+          userAgent,
+        });
+        res.setHeader('Retry-After', String(retryAfterSec));
+        res.status(429).json({
+          error: 'Rate limit exceeded. Request throttled by Chakravyuh AI Firewall.',
+          rule: 'FW_RATE_LIMIT_EXCEEDED',
+          retryAfterSeconds: retryAfterSec,
+        });
+        return;
+      }
     }
   }
 
@@ -309,6 +343,15 @@ export async function firewallMiddleware(req: Request, res: Response, next: Next
       userAgent,
     });
 
+    await recordAndBroadcastIdsAlert({
+      alertType: 'IDS_INJECTION_PROBE_DETECTED',
+      severity: attackMatch.severity,
+      sourceIp,
+      description: `Firewall blocked ${attackMatch.rule} attempt on ${method} ${endpoint} from IP ${sourceIp}.`,
+      actionTaken: `Blocked with HTTP 403 (${attackMatch.rule})`,
+      metadata: { rule: attackMatch.rule, endpoint, matchedPattern: attackMatch.matchedPattern },
+    });
+
     const v = violationCounts.get(sourceIp);
     if (!v || now - v.firstSeen > 15 * 60_000) {
       violationCounts.set(sourceIp, { count: 1, firstSeen: now });
@@ -318,22 +361,33 @@ export async function firewallMiddleware(req: Request, res: Response, next: Next
         memoryBlockedIps.add(sourceIp);
         if (admin) {
           try {
-            await admin.from('blocked_ips').upsert(
-              {
-                ip_address: sourceIp,
-                reason: `Auto-blocked after ${v.count} malicious firewall rule violations (${attackMatch.rule})`,
-                blocked_by: 'firewall_auto',
-                is_active: true,
-              },
-              { onConflict: 'ip_address' }
-            );
+            const { data: blockedRow } = await admin
+              .from('blocked_ips')
+              .upsert(
+                {
+                  ip_address: sourceIp,
+                  reason: `Auto-blocked after ${v.count} malicious firewall rule violations (${attackMatch.rule})`,
+                  blocked_by: 'firewall_auto',
+                  is_active: true,
+                },
+                { onConflict: 'ip_address' }
+              )
+              .select('*')
+              .single();
 
-            await admin.from('ids_alerts').insert({
-              alert_type: 'IDS_REPEAT_FIREWALL_INTRUSION',
+            if (blockedRow) {
+              realtimeBus.emitAdminEvent('blocked_ip_updated', {
+                action: 'blocked',
+                record: blockedRow,
+              });
+            }
+
+            await recordAndBroadcastIdsAlert({
+              alertType: 'IDS_REPEAT_FIREWALL_INTRUSION',
               severity: 'critical',
-              source_ip: sourceIp,
+              sourceIp,
               description: `IP ${sourceIp} triggered ${v.count} blocked payload rules within 15 minutes and was automatically quarantined.`,
-              action_taken: 'IP added to active Firewall Blocklist',
+              actionTaken: 'IP added to active Firewall Blocklist',
               metadata: { rule: attackMatch.rule, violation_count: v.count },
             });
           } catch {

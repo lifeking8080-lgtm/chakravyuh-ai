@@ -210,3 +210,54 @@ export interface HealthStatus {
   uptimeSeconds?: number;
   latencyMs?: number;
 }
+
+export type ThreatClassification = 'confirmed_threat' | 'potential_threat';
+
+export interface IpThreatSummary {
+  ipAddress: string;
+  totalEvents: number;
+  blockedFirewallCount: number;
+  failedLoginCount: number;
+  openIdsAlerts: number;
+  highestSeverity: RiskLevel;
+  lastSeen: string;
+  isCurrentlyBlocked: boolean;
+}
+
+export interface RealIdsAnalysisSnapshot {
+  analyzedAt: string;
+  windowHours: number;
+  threatLevel: 'nominal' | 'elevated' | 'high' | 'critical';
+  confirmedThreatsCount: number;
+  potentialThreatsCount: number;
+  openAlertsCount: number;
+  resolvedAlertsCount: number;
+  blockedRequestsCount: number;
+  throttledRequestsCount: number;
+  failedLoginsCount: number;
+  activeBlockedIpsCount: number;
+  classifiedIncidents: Array<{
+    id: string;
+    alertType: string;
+    classification: ThreatClassification;
+    severity: RiskLevel;
+    sourceIp: string | null;
+    description: string;
+    actionTaken: string;
+    createdAt: string;
+  }>;
+  topSuspiciousIps: IpThreatSummary[];
+  monitoringCapabilities: {
+    monitoredLayers: string[];
+    environmentLimitations: string[];
+  };
+}
+
+export interface AdminIdsAnalysisResult {
+  snapshot: RealIdsAnalysisSnapshot;
+  summary: string;
+  recommendations: string[];
+  engineMode: 'groq_llm' | 'openai_llm' | 'deterministic_rule_engine';
+  modelUsed: string;
+}
+

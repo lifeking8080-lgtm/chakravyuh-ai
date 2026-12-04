@@ -1,6 +1,7 @@
 import type { Request, Response, NextFunction } from 'express';
 import { getSupabaseAdmin } from '../lib/supabaseAdmin.js';
 import { extractClientIp } from './firewall.js';
+import { recordAndBroadcastIdsAlert } from '../services/idsService.js';
 
 export interface AuthenticatedProfile {
   id: string;
@@ -49,6 +50,17 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
   }
 
   if (profile.status !== 'approved') {
+    if (profile.status === 'suspended' || profile.status === 'revoked') {
+      void recordAndBroadcastIdsAlert({
+        userId: profile.id,
+        alertType: 'IDS_SUSPENDED_ACCOUNT_ACCESS_ATTEMPT',
+        severity: 'high',
+        sourceIp: extractClientIp(req),
+        description: `${profile.status.toUpperCase()} account @${profile.username} attempted authenticated API access to ${req.originalUrl}.`,
+        actionTaken: 'Blocked with HTTP 403 and logged to real-time IDS',
+        metadata: { endpoint: req.originalUrl, status: profile.status },
+      });
+    }
     res.status(403).json({
       error: `Account status is '${profile.status}'. Administrator approval is required.`,
       status: profile.status,
@@ -63,17 +75,16 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
 export async function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
   await requireAuth(req, res, async () => {
     if (!req.authUser || req.authUser.role !== 'admin') {
-      const admin = getSupabaseAdmin();
       const sourceIp = extractClientIp(req);
-      if (admin && req.authUser) {
+      if (req.authUser) {
         try {
-          await admin.from('ids_alerts').insert({
-            user_id: req.authUser.id,
-            alert_type: 'IDS_UNAUTHORIZED_ADMIN_ACCESS',
+          await recordAndBroadcastIdsAlert({
+            userId: req.authUser.id,
+            alertType: 'IDS_UNAUTHORIZED_ADMIN_ACCESS',
             severity: 'high',
-            source_ip: sourceIp,
+            sourceIp,
             description: `Non-admin user @${req.authUser.username} attempted to invoke privileged admin endpoint ${req.originalUrl}.`,
-            action_taken: 'Blocked with HTTP 403 and logged to IDS',
+            actionTaken: 'Blocked with HTTP 403 and logged to real-time IDS',
             metadata: { endpoint: req.originalUrl, role: req.authUser.role },
           });
         } catch {

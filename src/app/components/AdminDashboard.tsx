@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ShieldAlert,
   Users,
@@ -25,6 +25,8 @@ import {
   Search,
   Radio,
   Unlock,
+  Sparkles,
+  Info,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -35,7 +37,7 @@ import {
   Tooltip,
   CartesianGrid,
 } from 'recharts';
-import { supabase, apiRequest } from '@/lib/supabase';
+import { supabase, apiRequest, apiBaseUrl, buildApiUrl } from '@/lib/supabase';
 import { hashAppLockPin, verifyAppLockPin } from '@/lib/crypto';
 import {
   isPlatformAuthenticatorAvailable,
@@ -56,6 +58,8 @@ import type {
   WebAuthnCredentialRecord,
   SystemSecurityState,
   HealthStatus,
+  RealIdsAnalysisSnapshot,
+  AdminIdsAnalysisResult,
 } from '@/lib/types';
 
 interface AdminDashboardProps {
@@ -81,11 +85,43 @@ interface AdminChatMessage {
   timestamp: string;
 }
 
+function upsertById<T extends { id: string }>(list: T[], item: T, maxItems = 150): T[] {
+  const idx = list.findIndex((x) => x.id === item.id);
+  if (idx >= 0) {
+    const copy = [...list];
+    copy[idx] = { ...copy[idx], ...item };
+    return copy;
+  }
+  return [item, ...list].slice(0, maxItems);
+}
+
+const TelemetryBarChart = memo(function TelemetryBarChart({
+  data,
+}: {
+  data: Array<{ name: string; count: number }>;
+}) {
+  return (
+    <div className="h-64 w-full">
+      <ResponsiveContainer width="100%" height="100%">
+        <BarChart data={data}>
+          <CartesianGrid strokeDasharray="3 3" stroke="#334155" opacity={0.2} />
+          <XAxis dataKey="name" tick={{ fontSize: 11 }} />
+          <YAxis allowDecimals={false} tick={{ fontSize: 11 }} />
+          <Tooltip />
+          <Bar dataKey="count" fill="#7c3aed" radius={[6, 6, 0, 0]} />
+        </BarChart>
+      </ResponsiveContainer>
+    </div>
+  );
+});
+
 export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: AdminDashboardProps) {
   const [adminProfile, setAdminProfile] = useState<UserProfile>(initialProfile);
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [streamStatus, setStreamStatus] = useState<'sse' | 'polling' | 'paused'>('sse');
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -99,6 +135,9 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
   const [securityEvents, setSecurityEvents] = useState<SecurityEventRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<AdminAuditLogRecord[]>([]);
   const [adminPasskeys, setAdminPasskeys] = useState<WebAuthnCredentialRecord[]>([]);
+  const [idsAnalysis, setIdsAnalysis] = useState<RealIdsAnalysisSnapshot | null>(null);
+  const [aiIdsReport, setAiIdsReport] = useState<AdminIdsAnalysisResult | null>(null);
+  const [analyzingIds, setAnalyzingIds] = useState(false);
   const [systemLockdown, setSystemLockdown] = useState<SystemSecurityState>({
     emergency_lockdown: false,
     lockdown_reason: null,
@@ -116,6 +155,7 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
   const [isLocked, setIsLocked] = useState(false);
   const [lockReason, setLockReason] = useState('Admin Console locked automatically after 30 seconds of inactivity.');
   const lastActivityRef = useRef<number>(Date.now());
+  const initialLoadedRef = useRef<boolean>(false);
 
   // Emergency Lockdown Confirmation Modal
   const [lockdownModalOpen, setLockdownModalOpen] = useState(false);
@@ -128,7 +168,7 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
       id: 'admin-ai-welcome',
       role: 'assistant',
       content:
-        'Chakravyuh Admin Security Analyst active. I can triage open IDS alerts, analyze blocked firewall patterns, review pending user approvals, or advise on Emergency Lockdown posture without ever accessing user vault secrets.',
+        'Chakravyuh Admin Security Analyst active. I can triage open IDS alerts, distinguish confirmed threats from potential anomalies, analyze blocked firewall patterns, review pending user approvals, or advise on Emergency Lockdown posture without ever accessing user vault secrets.',
       timestamp: new Date().toLocaleTimeString(),
     },
   ]);
@@ -142,99 +182,297 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
   const [newPin, setNewPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
 
-  const loadGovernanceData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [apiRes, healthRes, passkeyRes] = await Promise.all([
-        apiRequest<{
-          users: UserProfile[];
-          requests: AccessRequestRecord[];
-          idsAlerts: IdsAlertRecord[];
-          firewallEvents: FirewallEventRecord[];
-          blockedIps: BlockedIpRecord[];
-          loginHistory: LoginHistoryRecord[];
-          auditLogs: AdminAuditLogRecord[];
-          securityEvents: SecurityEventRecord[];
-          systemLockdown: SystemSecurityState;
-        }>('/api/admin/overview'),
-        apiRequest<HealthStatus>('/api/health'),
-        supabase
-          .from('webauthn_credentials')
-          .select('*')
-          .eq('user_id', adminProfile.id)
-          .order('created_at', { ascending: false }),
-      ]);
-
-      if (healthRes.ok && healthRes.data) {
-        setHealthStatus(healthRes.data);
+  const loadGovernanceData = useCallback(
+    async (options?: { silent?: boolean }) => {
+      const silent = Boolean(options?.silent);
+      if (!initialLoadedRef.current) {
+        setLoading(true);
+      } else if (!silent) {
+        setRefreshing(true);
       }
 
-      if (passkeyRes.data) {
-        setAdminPasskeys(passkeyRes.data as WebAuthnCredentialRecord[]);
-      }
+      try {
+        const [apiRes, healthRes, passkeyRes] = await Promise.all([
+          apiRequest<{
+            users: UserProfile[];
+            requests: AccessRequestRecord[];
+            idsAlerts: IdsAlertRecord[];
+            firewallEvents: FirewallEventRecord[];
+            blockedIps: BlockedIpRecord[];
+            loginHistory: LoginHistoryRecord[];
+            auditLogs: AdminAuditLogRecord[];
+            securityEvents: SecurityEventRecord[];
+            systemLockdown: SystemSecurityState;
+            idsAnalysis?: RealIdsAnalysisSnapshot;
+          }>('/api/admin/overview'),
+          apiRequest<HealthStatus>('/api/health'),
+          supabase
+            .from('webauthn_credentials')
+            .select('*')
+            .eq('user_id', adminProfile.id)
+            .order('created_at', { ascending: false }),
+        ]);
 
-      if (apiRes.ok && apiRes.data) {
-        setUsers(apiRes.data.users || []);
-        setRequests(apiRes.data.requests || []);
-        setIdsAlerts(apiRes.data.idsAlerts || []);
-        setFirewallEvents(apiRes.data.firewallEvents || []);
-        setBlockedIps(apiRes.data.blockedIps || []);
-        setLoginHistory(apiRes.data.loginHistory || []);
-        setAuditLogs(apiRes.data.auditLogs || []);
-        setSecurityEvents(apiRes.data.securityEvents || []);
-        if (apiRes.data.systemLockdown) {
-          setSystemLockdown(apiRes.data.systemLockdown);
+        if (healthRes.ok && healthRes.data) {
+          setHealthStatus(healthRes.data);
         }
-        return;
+
+        if (passkeyRes.data) {
+          setAdminPasskeys(passkeyRes.data as WebAuthnCredentialRecord[]);
+        }
+
+        if (apiRes.ok && apiRes.data) {
+          setUsers(apiRes.data.users || []);
+          setRequests(apiRes.data.requests || []);
+          setIdsAlerts(apiRes.data.idsAlerts || []);
+          setFirewallEvents(apiRes.data.firewallEvents || []);
+          setBlockedIps(apiRes.data.blockedIps || []);
+          setLoginHistory(apiRes.data.loginHistory || []);
+          setAuditLogs(apiRes.data.auditLogs || []);
+          setSecurityEvents(apiRes.data.securityEvents || []);
+          if (apiRes.data.systemLockdown) {
+            setSystemLockdown(apiRes.data.systemLockdown);
+          }
+          if (apiRes.data.idsAnalysis) {
+            setIdsAnalysis(apiRes.data.idsAnalysis);
+          }
+          return;
+        }
+
+        if (apiRes.status !== 0 && apiRes.status !== 503 && apiRes.error && !silent) {
+          setBanner({ type: 'err', text: apiRes.error });
+        }
+
+        // Direct RLS-authenticated fallback if backend API is unavailable
+        const [
+          { data: uData },
+          { data: rData },
+          { data: iData },
+          { data: fData },
+          { data: bData },
+          { data: lData },
+          { data: sData },
+          { data: aData },
+        ] = await Promise.all([
+          supabase.from('profiles').select('*').order('created_at', { ascending: false }),
+          supabase.from('access_requests').select('*').order('created_at', { ascending: false }).limit(150),
+          supabase.from('ids_alerts').select('*').order('created_at', { ascending: false }).limit(150),
+          supabase.from('firewall_events').select('*').order('created_at', { ascending: false }).limit(150),
+          supabase.from('blocked_ips').select('*').order('created_at', { ascending: false }).limit(100),
+          supabase.from('login_history').select('*').order('created_at', { ascending: false }).limit(120),
+          supabase.from('security_events').select('*').order('created_at', { ascending: false }).limit(120),
+          supabase.from('admin_audit_logs').select('*').order('created_at', { ascending: false }).limit(100),
+        ]);
+
+        setUsers((uData || []) as UserProfile[]);
+        setRequests((rData || []) as AccessRequestRecord[]);
+        setIdsAlerts((iData || []) as IdsAlertRecord[]);
+        setFirewallEvents((fData || []) as FirewallEventRecord[]);
+        setBlockedIps((bData || []) as BlockedIpRecord[]);
+        setLoginHistory((lData || []) as LoginHistoryRecord[]);
+        setSecurityEvents((sData || []) as SecurityEventRecord[]);
+        setAuditLogs((aData || []) as AdminAuditLogRecord[]);
+      } finally {
+        initialLoadedRef.current = true;
+        setLoading(false);
+        setRefreshing(false);
       }
-
-      // Direct RLS-authenticated fallback if backend API is unavailable
-      const [
-        { data: uData },
-        { data: rData },
-        { data: iData },
-        { data: fData },
-        { data: bData },
-        { data: lData },
-        { data: sData },
-        { data: aData },
-      ] = await Promise.all([
-        supabase.from('profiles').select('*').order('created_at', { ascending: false }),
-        supabase.from('access_requests').select('*').order('created_at', { ascending: false }).limit(100),
-        supabase.from('ids_alerts').select('*').order('created_at', { ascending: false }).limit(100),
-        supabase.from('firewall_events').select('*').order('created_at', { ascending: false }).limit(120),
-        supabase.from('blocked_ips').select('*').order('created_at', { ascending: false }).limit(100),
-        supabase.from('login_history').select('*').order('created_at', { ascending: false }).limit(100),
-        supabase.from('security_events').select('*').order('created_at', { ascending: false }).limit(100),
-        supabase.from('admin_audit_logs').select('*').order('created_at', { ascending: false }).limit(100),
-      ]);
-
-      setUsers((uData || []) as UserProfile[]);
-      setRequests((rData || []) as AccessRequestRecord[]);
-      setIdsAlerts((iData || []) as IdsAlertRecord[]);
-      setFirewallEvents((fData || []) as FirewallEventRecord[]);
-      setBlockedIps((bData || []) as BlockedIpRecord[]);
-      setLoginHistory((lData || []) as LoginHistoryRecord[]);
-      setSecurityEvents((sData || []) as SecurityEventRecord[]);
-      setAuditLogs((aData || []) as AdminAuditLogRecord[]);
-    } finally {
-      setLoading(false);
-    }
-  }, [adminProfile.id]);
+    },
+    [adminProfile.id]
+  );
 
   useEffect(() => {
     loadGovernanceData();
     isPlatformAuthenticatorAvailable().then(setPlatformSupported);
   }, [loadGovernanceData]);
 
-  // Real-time polling when autoRefresh is enabled
+  // Real-time authenticated Server-Sent Events (SSE) stream for live IDS & governance updates
   useEffect(() => {
-    if (!autoRefresh || isLocked) return;
+    if (!autoRefresh || isLocked) {
+      setStreamStatus('paused');
+      return;
+    }
+
+    let cancelled = false;
+    let controller: AbortController | null = null;
+    let reconnectTimer: number | null = null;
+    let idsRefreshTimer: number | null = null;
+    let reconnectDelay = 3000;
+
+    const scheduleIdsAnalysisRefresh = () => {
+      if (idsRefreshTimer) window.clearTimeout(idsRefreshTimer);
+      idsRefreshTimer = window.setTimeout(async () => {
+        if (cancelled) return;
+        const res = await apiRequest<RealIdsAnalysisSnapshot>('/api/admin/ids/analysis?windowHours=24');
+        if (res.ok && res.data && !cancelled) {
+          setIdsAnalysis(res.data);
+        }
+      }, 1200);
+    };
+
+    const handleSseMessage = (eventType: string, rawJson: string) => {
+      try {
+        const parsed = JSON.parse(rawJson) as {
+          kind?: string;
+          type?: string;
+          payload?: Record<string, unknown>;
+          data?: Record<string, unknown>;
+        };
+        const payload = parsed.payload || parsed.data || {};
+        const effectiveType = parsed.kind || parsed.type || eventType;
+
+        if (effectiveType === 'connected') {
+          setStreamStatus('sse');
+          if (payload.lockdown) {
+            setSystemLockdown(payload.lockdown as unknown as SystemSecurityState);
+          }
+          return;
+        }
+        if (effectiveType === 'ids_alert') {
+          setIdsAlerts((prev) => upsertById(prev, payload as unknown as IdsAlertRecord));
+          scheduleIdsAnalysisRefresh();
+          return;
+        }
+        if (effectiveType === 'ids_alert_resolved') {
+          setIdsAlerts((prev) => upsertById(prev, payload as unknown as IdsAlertRecord));
+          scheduleIdsAnalysisRefresh();
+          return;
+        }
+        if (effectiveType === 'firewall_event') {
+          setFirewallEvents((prev) => upsertById(prev, payload as unknown as FirewallEventRecord));
+          scheduleIdsAnalysisRefresh();
+          return;
+        }
+        if (effectiveType === 'security_event') {
+          setSecurityEvents((prev) => upsertById(prev, payload as unknown as SecurityEventRecord));
+          return;
+        }
+        if (effectiveType === 'login_event') {
+          setLoginHistory((prev) => upsertById(prev, payload as unknown as LoginHistoryRecord));
+          scheduleIdsAnalysisRefresh();
+          return;
+        }
+        if (effectiveType === 'access_request') {
+          setRequests((prev) => upsertById(prev, payload as unknown as AccessRequestRecord));
+          return;
+        }
+        if (effectiveType === 'user_updated' && payload.profile) {
+          setUsers((prev) => upsertById(prev, payload.profile as unknown as UserProfile, 300));
+          return;
+        }
+        if (effectiveType === 'lockdown_updated') {
+          setSystemLockdown(payload as unknown as SystemSecurityState);
+          return;
+        }
+        if (effectiveType === 'blocked_ip_updated') {
+          const rec = payload.record as BlockedIpRecord | null | undefined;
+          const ipAddr = typeof payload.ipAddress === 'string' ? payload.ipAddress : rec?.ip_address;
+          if (rec) {
+            setBlockedIps((prev) => upsertById(prev, rec));
+          } else if (ipAddr && payload.action === 'unblocked') {
+            setBlockedIps((prev) =>
+              prev.map((b) => (b.ip_address === ipAddr ? { ...b, is_active: false } : b))
+            );
+          }
+          scheduleIdsAnalysisRefresh();
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    };
+
+    const connectStream = async () => {
+      if (cancelled) return;
+      const built = buildApiUrl(apiBaseUrl, '/api/admin/events/stream');
+      if (!built.url || built.error) {
+        setStreamStatus('polling');
+        return;
+      }
+
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData.session?.access_token;
+      if (!token || cancelled) {
+        setStreamStatus('polling');
+        return;
+      }
+
+      controller = new AbortController();
+      try {
+        const response = await fetch(built.url, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'text/event-stream',
+          },
+          signal: controller.signal,
+        });
+
+        if (!response.ok || !response.body) {
+          throw new Error(`SSE unavailable (${response.status})`);
+        }
+
+        reconnectDelay = 3000;
+        setStreamStatus('sse');
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!cancelled) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() || '';
+
+          for (const frame of frames) {
+            if (!frame.trim() || frame.startsWith(':')) continue;
+            let eventType = 'message';
+            const dataLines: string[] = [];
+            for (const line of frame.split('\n')) {
+              if (line.startsWith('event:')) {
+                eventType = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trim());
+              }
+            }
+            if (dataLines.length > 0) {
+              handleSseMessage(eventType, dataLines.join('\n'));
+            }
+          }
+        }
+      } catch {
+        if (!cancelled) {
+          setStreamStatus('polling');
+        }
+      }
+
+      if (!cancelled) {
+        const waitMs = reconnectDelay;
+        reconnectDelay = Math.min(reconnectDelay * 2, 15_000);
+        reconnectTimer = window.setTimeout(connectStream, waitMs);
+      }
+    };
+
+    void connectStream();
+
+    return () => {
+      cancelled = true;
+      if (controller) controller.abort();
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      if (idsRefreshTimer) window.clearTimeout(idsRefreshTimer);
+    };
+  }, [autoRefresh, isLocked]);
+
+  // Lightweight polling fallback only when SSE stream is unavailable
+  useEffect(() => {
+    if (!autoRefresh || isLocked || streamStatus !== 'polling') return;
     const timer = window.setInterval(() => {
-      loadGovernanceData();
-    }, 10_000);
+      void loadGovernanceData({ silent: true });
+    }, 15_000);
     return () => window.clearInterval(timer);
-  }, [autoRefresh, isLocked, loadGovernanceData]);
+  }, [autoRefresh, isLocked, streamStatus, loadGovernanceData]);
 
   // Mandatory 30-second inactivity auto-lock for Admin Console
   useEffect(() => {
@@ -266,43 +504,57 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
     setBanner(null);
     setActionBusy(targetUser.id);
     try {
-      const res = await apiRequest(`/api/admin/users/${encodeURIComponent(targetUser.id)}/status`, {
+      const res = await apiRequest<{
+        ok?: boolean;
+        profile?: UserProfile;
+        request?: AccessRequestRecord | null;
+      }>(`/api/admin/users/${encodeURIComponent(targetUser.id)}/status`, {
         method: 'POST',
         body: JSON.stringify({ status, requestId }),
       });
+
+      let confirmedProfile = res.data?.profile || null;
+      let confirmedRequest = res.data?.request || null;
 
       if (!res.ok) {
         if (res.status !== 0 && res.status !== 503) {
           setBanner({ type: 'err', text: res.error || 'Failed to update account status.' });
           return;
         }
+        const nowIso = new Date().toISOString();
         const updatePayload: Record<string, unknown> = { status };
         if (status === 'approved') {
-          updatePayload.approved_at = new Date().toISOString();
+          updatePayload.approved_at = nowIso;
           updatePayload.revoked_at = null;
         } else if (status === 'revoked' || status === 'suspended') {
-          updatePayload.revoked_at = new Date().toISOString();
+          updatePayload.revoked_at = nowIso;
         }
 
-        const { error } = await supabase
+        const { data: updatedProfRow, error } = await supabase
           .from('profiles')
           .update(updatePayload)
-          .eq('id', targetUser.id);
+          .eq('id', targetUser.id)
+          .select('*')
+          .maybeSingle();
 
         if (error) {
           setBanner({ type: 'err', text: error.message });
           return;
         }
+        confirmedProfile = (updatedProfRow as UserProfile | null) || null;
 
         if (requestId && (status === 'approved' || status === 'rejected')) {
-          await supabase
+          const { data: updatedReqRow } = await supabase
             .from('access_requests')
             .update({
               status,
               reviewed_by: adminProfile.id,
-              reviewed_at: new Date().toISOString(),
+              reviewed_at: nowIso,
             })
-            .eq('id', requestId);
+            .eq('id', requestId)
+            .select('*')
+            .maybeSingle();
+          confirmedRequest = (updatedReqRow as AccessRequestRecord | null) || null;
         }
 
         await supabase.from('admin_audit_logs').insert({
@@ -315,11 +567,59 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
         });
       }
 
+      // Immediately update UI state so Users list, Users(N) count, and Approvals(N) stay synced
+      if (confirmedProfile) {
+        setUsers((prev) => upsertById(prev, confirmedProfile!, 300));
+      } else {
+        setUsers((prev) => {
+          const exists = prev.some((u) => u.id === targetUser.id);
+          if (exists) {
+            return prev.map((u) => (u.id === targetUser.id ? { ...u, status } : u));
+          }
+          const matchedReq = requests.find((r) => r.user_id === targetUser.id);
+          if (!matchedReq) return prev;
+          const synthesized: UserProfile = {
+            id: targetUser.id,
+            username: matchedReq.username,
+            email: matchedReq.email,
+            role: 'user',
+            status,
+            webauthn_enabled: false,
+            app_lock_enabled: false,
+            app_lock_pin_hash: null,
+            app_lock_salt: null,
+            app_lock_timeout_sec: 300,
+            vault_kdf_salt: null,
+            vault_kdf_iterations: 310000,
+            vault_verifier_ciphertext: null,
+            vault_verifier_iv: null,
+            created_at: matchedReq.created_at,
+            approved_at: status === 'approved' ? new Date().toISOString() : null,
+            revoked_at: status === 'revoked' || status === 'suspended' ? new Date().toISOString() : null,
+          };
+          return [synthesized, ...prev];
+        });
+      }
+
+      if (confirmedRequest) {
+        setRequests((prev) => upsertById(prev, confirmedRequest!));
+      } else if (status === 'approved' || status === 'rejected') {
+        setRequests((prev) =>
+          prev.map((r) =>
+            r.id === requestId || (r.user_id === targetUser.id && r.status === 'pending')
+              ? { ...r, status }
+              : r
+          )
+        );
+      }
+
       setBanner({
         type: 'ok',
         text: `Updated @${targetUser.username} status to ${status.toUpperCase()}.`,
       });
-      await loadGovernanceData();
+
+      // Refresh full overview silently in the background without blocking button responsiveness
+      void loadGovernanceData({ silent: true });
     } finally {
       setActionBusy(null);
     }
@@ -328,10 +628,17 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
   const handleResolveAlert = async (alertId: string) => {
     setActionBusy(alertId);
     try {
-      const res = await apiRequest(`/api/admin/ids-alerts/${encodeURIComponent(alertId)}/resolve`, {
-        method: 'POST',
-      });
-      if (!res.ok && (res.status === 0 || res.status === 503)) {
+      const res = await apiRequest<{ ok?: boolean; alert?: IdsAlertRecord }>(
+        `/api/admin/ids-alerts/${encodeURIComponent(alertId)}/resolve`,
+        {
+          method: 'POST',
+        }
+      );
+      if (!res.ok) {
+        if (res.status !== 0 && res.status !== 503) {
+          setBanner({ type: 'err', text: res.error || 'Failed to resolve IDS alert.' });
+          return;
+        }
         await supabase
           .from('ids_alerts')
           .update({
@@ -341,9 +648,71 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
           })
           .eq('id', alertId);
       }
-      await loadGovernanceData();
+      setIdsAlerts((prev) =>
+        prev.map((a) =>
+          a.id === alertId
+            ? res.data?.alert || { ...a, resolved: true, resolved_at: new Date().toISOString() }
+            : a
+        )
+      );
+      void loadGovernanceData({ silent: true });
     } finally {
       setActionBusy(null);
+    }
+  };
+
+  const handleQuickBlockIp = async (ipAddress: string, reason?: string) => {
+    const cleanIp = ipAddress.trim();
+    if (!cleanIp || cleanIp === 'unknown') return;
+    setActionBusy(`block:${cleanIp}`);
+    setBanner(null);
+    try {
+      const finalReason = reason || 'Blocked from Intelligent IDS Threat Console';
+      const res = await apiRequest<{ ok?: boolean; record?: BlockedIpRecord }>('/api/admin/blocked-ips', {
+        method: 'POST',
+        body: JSON.stringify({ ipAddress: cleanIp, reason: finalReason }),
+      });
+      if (!res.ok) {
+        if (res.status !== 0 && res.status !== 503) {
+          setBanner({ type: 'err', text: res.error || 'Failed to block IP.' });
+          return;
+        }
+        await supabase.from('blocked_ips').upsert(
+          {
+            ip_address: cleanIp,
+            reason: finalReason,
+            blocked_by: adminProfile.email,
+            is_active: true,
+          },
+          { onConflict: 'ip_address' }
+        );
+      }
+      if (res.data?.record) {
+        setBlockedIps((prev) => upsertById(prev, res.data!.record!));
+      }
+      setBanner({ type: 'ok', text: `IP ${cleanIp} blocked at Layer 1 Firewall.` });
+      void loadGovernanceData({ silent: true });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleRunIdsAnalysis = async () => {
+    setAnalyzingIds(true);
+    setBanner(null);
+    try {
+      const res = await apiRequest<AdminIdsAnalysisResult>('/api/admin/ids/analyze', {
+        method: 'POST',
+        body: JSON.stringify({ windowHours: 24 }),
+      });
+      if (!res.ok || !res.data) {
+        setBanner({ type: 'err', text: res.error || 'Unable to run Intelligent IDS analysis.' });
+        return;
+      }
+      setAiIdsReport(res.data);
+      setIdsAnalysis(res.data.snapshot);
+    } finally {
+      setAnalyzingIds(false);
     }
   };
 
@@ -356,7 +725,7 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
     setActionBusy('block-ip');
     setBanner(null);
     try {
-      const res = await apiRequest('/api/admin/blocked-ips', {
+      const res = await apiRequest<{ ok?: boolean; record?: BlockedIpRecord }>('/api/admin/blocked-ips', {
         method: 'POST',
         body: JSON.stringify({ ipAddress: ip, reason }),
       });
@@ -375,10 +744,13 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
           { onConflict: 'ip_address' }
         );
       }
+      if (res.data?.record) {
+        setBlockedIps((prev) => upsertById(prev, res.data!.record!));
+      }
       setNewBlockIp('');
       setNewBlockReason('');
       setBanner({ type: 'ok', text: `IP ${ip} added to active firewall blocklist.` });
-      await loadGovernanceData();
+      void loadGovernanceData({ silent: true });
     } finally {
       setActionBusy(null);
     }
@@ -386,15 +758,24 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
 
   const handleUnblockIp = async (ipAddress: string) => {
     setActionBusy(ipAddress);
+    setBanner(null);
     try {
       const res = await apiRequest('/api/admin/blocked-ips/unblock', {
         method: 'POST',
         body: JSON.stringify({ ipAddress }),
       });
-      if (!res.ok && (res.status === 0 || res.status === 503)) {
+      if (!res.ok) {
+        if (res.status !== 0 && res.status !== 503) {
+          setBanner({ type: 'err', text: res.error || 'Failed to unblock IP.' });
+          return;
+        }
         await supabase.from('blocked_ips').update({ is_active: false }).eq('ip_address', ipAddress);
       }
-      await loadGovernanceData();
+      setBlockedIps((prev) =>
+        prev.map((b) => (b.ip_address === ipAddress ? { ...b, is_active: false } : b))
+      );
+      setBanner({ type: 'ok', text: `Unblocked IP ${ipAddress}.` });
+      void loadGovernanceData({ silent: true });
     } finally {
       setActionBusy(null);
     }
@@ -430,7 +811,7 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
           ? 'Emergency Security Lockdown ACTIVATED. Non-admin API access blocked and non-admin sessions revoked.'
           : 'Emergency Security Lockdown LIFTED. Normal gateway operations resumed.',
       });
-      await loadGovernanceData();
+      void loadGovernanceData({ silent: true });
     } finally {
       setActionBusy(null);
     }
@@ -797,18 +1178,22 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
                   ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
                   : 'border-slate-200 dark:border-slate-800 text-slate-500'
               }`}
-              title="Toggle 10-second live telemetry refresh"
+              title="Toggle live SSE telemetry streaming"
             >
               <Radio className={`w-3.5 h-3.5 ${autoRefresh ? 'animate-pulse' : ''}`} />
-              Live: {autoRefresh ? 'ON' : 'OFF'}
+              {autoRefresh
+                ? streamStatus === 'sse'
+                  ? 'Live: SSE'
+                  : 'Live: Polling'
+                : 'Live: OFF'}
             </button>
             <button
               type="button"
-              onClick={loadGovernanceData}
+              onClick={() => loadGovernanceData({ silent: false })}
               className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-900 text-slate-500"
               title="Refresh Governance Data"
             >
-              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`w-4 h-4 ${loading || refreshing ? 'animate-spin' : ''}`} />
             </button>
             <button
               type="button"
@@ -1004,17 +1389,7 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
                     </p>
                   </div>
                 ) : (
-                  <div className="h-64 w-full">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <BarChart data={telemetryChartData}>
-                        <CartesianGrid strokeDasharray="3 3" stroke="#334155" opacity={0.2} />
-                        <XAxis dataKey="name" tick={{ fontSize: 11 }} />
-                        <YAxis allowDecimals={false} tick={{ fontSize: 11 }} />
-                        <Tooltip />
-                        <Bar dataKey="count" fill="#7c3aed" radius={[6, 6, 0, 0]} />
-                      </BarChart>
-                    </ResponsiveContainer>
-                  </div>
+                  <TelemetryBarChart data={telemetryChartData} />
                 )}
               </div>
 
@@ -1165,9 +1540,13 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
                             req.id
                           )
                         }
-                        className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                        className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5"
                       >
-                        <UserCheck className="w-3.5 h-3.5" />
+                        {actionBusy === req.user_id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <UserCheck className="w-3.5 h-3.5" />
+                        )}
                         Approve
                       </button>
                       <button
@@ -1180,7 +1559,7 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
                             req.id
                           )
                         }
-                        className="px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                        className="px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5"
                       >
                         <UserX className="w-3.5 h-3.5" />
                         Reject
@@ -1290,50 +1669,222 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
         )}
 
         {activeTab === 'threats' && (
-          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6">
-            <h3 className="font-bold text-base mb-4">System-Wide Intrusion Detection (IDS) Alerts</h3>
-            {idsAlerts.length === 0 ? (
-              <p className="text-xs text-slate-500">No IDS alerts recorded.</p>
-            ) : (
-              <div className="space-y-3">
-                {idsAlerts.map((alert) => (
-                  <div
-                    key={alert.id}
-                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
-                  >
-                    <div>
-                      <div className="flex items-center gap-2 mb-1">
-                        <span className="font-bold">{alert.alert_type}</span>
-                        <span className="uppercase px-2 py-0.5 rounded bg-red-500/10 text-red-600 dark:text-red-400 font-semibold text-[10px]">
-                          {alert.severity}
-                        </span>
-                        {alert.resolved && (
-                          <span className="uppercase px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-semibold text-[10px]">
-                            Resolved
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-slate-600 dark:text-slate-300">{alert.description}</p>
-                      <div className="text-[11px] text-slate-500 mt-1">
-                        Source IP: {alert.source_ip || 'unknown'} &bull;{' '}
-                        {new Date(alert.created_at).toLocaleString()}
-                      </div>
-                    </div>
-                    {!alert.resolved && (
-                      <button
-                        type="button"
-                        disabled={actionBusy === alert.id}
-                        onClick={() => handleResolveAlert(alert.id)}
-                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold inline-flex items-center gap-1.5 shrink-0"
+          <div className="space-y-6">
+            {/* Intelligent IDS Real-Time Correlation & Classification */}
+            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h3 className="font-bold text-base">Intelligent IDS Threat Intelligence</h3>
+                    {idsAnalysis && (
+                      <span
+                        className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                          idsAnalysis.threatLevel === 'critical'
+                            ? 'bg-red-500/15 text-red-600 dark:text-red-400'
+                            : idsAnalysis.threatLevel === 'high'
+                            ? 'bg-orange-500/15 text-orange-600 dark:text-orange-400'
+                            : idsAnalysis.threatLevel === 'elevated'
+                            ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                            : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                        }`}
                       >
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        Mark Resolved
-                      </button>
+                        Threat Level: {idsAnalysis.threatLevel}
+                      </span>
                     )}
                   </div>
-                ))}
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    24-hour real PostgreSQL &amp; gateway correlation distinguishing confirmed intrusions from potential behavioral anomalies
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={analyzingIds}
+                  onClick={handleRunIdsAnalysis}
+                  className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
+                >
+                  {analyzingIds ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  {analyzingIds ? 'Analyzing Telemetry...' : 'Run Intelligent IDS Analysis'}
+                </button>
               </div>
-            )}
+
+              {idsAnalysis && (
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                  <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/25">
+                    <div className="text-red-700 dark:text-red-300 font-medium">Confirmed Threats</div>
+                    <div className="text-xl font-extrabold text-red-600 dark:text-red-400 mt-1">
+                      {idsAnalysis.confirmedThreatsCount}
+                    </div>
+                  </div>
+                  <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/25">
+                    <div className="text-amber-700 dark:text-amber-300 font-medium">Potential Anomalies</div>
+                    <div className="text-xl font-extrabold text-amber-600 dark:text-amber-400 mt-1">
+                      {idsAnalysis.potentialThreatsCount}
+                    </div>
+                  </div>
+                  <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <div className="text-slate-500 font-medium">Blocked Gateway Requests</div>
+                    <div className="text-xl font-extrabold mt-1">{idsAnalysis.blockedRequestsCount}</div>
+                  </div>
+                  <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <div className="text-slate-500 font-medium">Failed Logins (24h)</div>
+                    <div className="text-xl font-extrabold mt-1">{idsAnalysis.failedLoginsCount}</div>
+                  </div>
+                </div>
+              )}
+
+              {aiIdsReport && (
+                <div className="p-4 rounded-xl bg-purple-500/10 border border-purple-500/30 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-purple-700 dark:text-purple-300 flex items-center gap-1.5">
+                      <Bot className="w-4 h-4" />
+                      Intelligent IDS Executive Assessment
+                    </span>
+                    <span className="text-[11px] font-mono text-slate-500">
+                      {aiIdsReport.modelUsed}
+                    </span>
+                  </div>
+                  <p className="text-slate-700 dark:text-slate-200 leading-relaxed">
+                    {aiIdsReport.summary}
+                  </p>
+                  {aiIdsReport.recommendations.length > 0 && (
+                    <ul className="space-y-1 text-[11px] text-slate-600 dark:text-slate-300 list-disc pl-4">
+                      {aiIdsReport.recommendations.map((rec) => (
+                        <li key={rec}>{rec}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {idsAnalysis && idsAnalysis.topSuspiciousIps.length > 0 && (
+                <div>
+                  <h4 className="text-xs font-bold mb-2">Top Active Source IPs (Real Gateway Telemetry)</h4>
+                  <div className="space-y-2">
+                    {idsAnalysis.topSuspiciousIps.map((ip) => (
+                      <div
+                        key={ip.ipAddress}
+                        className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
+                      >
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono font-bold">{ip.ipAddress}</span>
+                            <span className="uppercase px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-[10px] font-semibold">
+                              {ip.highestSeverity}
+                            </span>
+                            {ip.isCurrentlyBlocked && (
+                              <span className="px-2 py-0.5 rounded bg-red-500/10 text-red-600 dark:text-red-400 text-[10px] font-bold">
+                                BLOCKED
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5">
+                            {ip.totalEvents} events &bull; {ip.openIdsAlerts} open IDS &bull;{' '}
+                            {ip.blockedFirewallCount} firewall blocks &bull; {ip.failedLoginCount} failed logins &bull; Last seen{' '}
+                            {new Date(ip.lastSeen).toLocaleString()}
+                          </div>
+                        </div>
+                        {!ip.isCurrentlyBlocked && (
+                          <button
+                            type="button"
+                            disabled={actionBusy === `block:${ip.ipAddress}`}
+                            onClick={() => handleQuickBlockIp(ip.ipAddress)}
+                            className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1 shrink-0"
+                          >
+                            {actionBusy === `block:${ip.ipAddress}` ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Ban className="w-3.5 h-3.5" />
+                            )}
+                            Block IP
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400 flex items-start gap-2.5">
+                <Info className="w-4 h-4 text-cyan-500 shrink-0 mt-0.5" />
+                <div>
+                  <strong>Monitoring Scope &amp; Limitations:</strong> Real-time IDS monitors live Express Security Gateway API traffic, behavioral abuse bursts, scanner user-agents, authentication anomalies, and PostgreSQL firewall events. Raw L2–L4 packet capture (PCAP), Wi-Fi/Bluetooth scanning, and host OS process inspection are not accessible inside browser or cloud container runtimes.
+                </div>
+              </div>
+            </div>
+
+            {/* System-Wide IDS Alerts List */}
+            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6">
+              <h3 className="font-bold text-base mb-4">System-Wide Intrusion Detection (IDS) Alerts</h3>
+              {idsAlerts.length === 0 ? (
+                <p className="text-xs text-slate-500">No IDS alerts recorded.</p>
+              ) : (
+                <div className="space-y-3">
+                  {idsAlerts.map((alert) => {
+                    const classification =
+                      (alert.metadata?.classification as string | undefined) ||
+                      (alert.severity === 'critical' || alert.severity === 'high'
+                        ? 'confirmed_threat'
+                        : 'potential_threat');
+                    return (
+                      <div
+                        key={alert.id}
+                        className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
+                      >
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2 mb-1">
+                            <span className="font-bold">{alert.alert_type}</span>
+                            <span className="uppercase px-2 py-0.5 rounded bg-red-500/10 text-red-600 dark:text-red-400 font-semibold text-[10px]">
+                              {alert.severity}
+                            </span>
+                            <span
+                              className={`uppercase px-2 py-0.5 rounded font-semibold text-[10px] ${
+                                classification === 'confirmed_threat'
+                                  ? 'bg-red-500/15 text-red-700 dark:text-red-300'
+                                  : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                              }`}
+                            >
+                              {classification === 'confirmed_threat'
+                                ? 'Confirmed Threat'
+                                : 'Potential Anomaly'}
+                            </span>
+                            {alert.resolved && (
+                              <span className="uppercase px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-semibold text-[10px]">
+                                Resolved
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-slate-600 dark:text-slate-300">{alert.description}</p>
+                          <div className="text-[11px] text-slate-500 mt-1">
+                            Source IP: {alert.source_ip || 'unknown'} &bull;{' '}
+                            {new Date(alert.created_at).toLocaleString()}
+                          </div>
+                        </div>
+                        {!alert.resolved && (
+                          <button
+                            type="button"
+                            disabled={actionBusy === alert.id}
+                            onClick={() => handleResolveAlert(alert.id)}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1.5 shrink-0"
+                          >
+                            {actionBusy === alert.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                            )}
+                            Mark Resolved
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
         )}
 
@@ -1384,11 +1935,16 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
                         </div>
                         <button
                           type="button"
+                          disabled={actionBusy === b.ip_address}
                           onClick={() => handleUnblockIp(b.ip_address)}
-                          className="p-1.5 rounded-lg text-slate-500 hover:text-emerald-500"
+                          className="p-1.5 rounded-lg text-slate-500 hover:text-emerald-500 disabled:opacity-50"
                           title="Unblock IP"
                         >
-                          <Trash2 className="w-4 h-4" />
+                          {actionBusy === b.ip_address ? (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                          ) : (
+                            <Trash2 className="w-4 h-4" />
+                          )}
                         </button>
                       </div>
                     ))

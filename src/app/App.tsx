@@ -48,6 +48,33 @@ export default function App() {
       }
 
       try {
+        const searchParams = new URLSearchParams(window.location.search);
+        const hashStr = window.location.hash || '';
+        const hashParams = new URLSearchParams(hashStr.startsWith('#') ? hashStr.slice(1) : hashStr);
+        const isRecoveryUrl =
+          searchParams.get('type') === 'recovery' ||
+          hashParams.get('type') === 'recovery' ||
+          hashStr.includes('type=recovery');
+        const tokenHash = searchParams.get('token_hash');
+
+        if (isRecoveryUrl && tokenHash) {
+          const { error: otpErr } = await supabase.auth.verifyOtp({
+            token_hash: tokenHash,
+            type: 'recovery',
+          });
+          if (otpErr && active) {
+            setRecoveryMsg({
+              type: 'err',
+              text: `Recovery link could not be verified: ${otpErr.message}. Request a fresh link from Sign In → Recover.`,
+            });
+          }
+        }
+
+        if (isRecoveryUrl) {
+          if (active) setView('password-recovery');
+          return;
+        }
+
         const { data } = await supabase.auth.getSession();
         const user = data.session?.user;
         if (!user) {
@@ -88,7 +115,7 @@ export default function App() {
         setView('password-recovery');
       } else if (event === 'SIGNED_OUT') {
         setProfile(null);
-        setView('landing');
+        setView((prev) => (prev === 'password-recovery' ? 'user-auth' : 'landing'));
       }
     });
 
@@ -134,6 +161,9 @@ export default function App() {
       setRecoveryPassword('');
       setRecoveryConfirm('');
       setRecoveryMsg({ type: 'ok', text: 'Password reset successfully. Redirecting to sign in...' });
+      if (window.location.hash || window.location.search) {
+        window.history.replaceState({}, '', window.location.pathname);
+      }
       await supabase.auth.signOut();
       setTimeout(() => setView('user-auth'), 1200);
     } finally {

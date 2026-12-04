@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Shield,
   ArrowLeft,
@@ -30,6 +30,7 @@ export function UserAuth({ onBack, onAuthenticated }: UserAuthProps) {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [recoveryEmail, setRecoveryEmail] = useState('');
+  const [recoveryCooldown, setRecoveryCooldown] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState<{
@@ -37,6 +38,14 @@ export function UserAuth({ onBack, onAuthenticated }: UserAuthProps) {
     title: string;
     message: string;
   } | null>(null);
+
+  useEffect(() => {
+    if (recoveryCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setRecoveryCooldown((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [recoveryCooldown]);
 
   const handleStatusNotice = (typedProfile: UserProfile): boolean => {
     if (typedProfile.status === 'pending') {
@@ -105,6 +114,41 @@ export function UserAuth({ onBack, onAuthenticated }: UserAuthProps) {
 
     setLoading(true);
     try {
+      const regRes = await apiRequest<{
+        ok?: boolean;
+        username?: string;
+        email?: string;
+        requestCode?: string | null;
+      }>('/api/auth/register', {
+        method: 'POST',
+        body: JSON.stringify({
+          username: cleanUsername,
+          email: cleanEmail,
+          password,
+        }),
+      });
+
+      if (regRes.ok) {
+        setNotice({
+          type: 'pending',
+          title: 'Registration Submitted — Awaiting Approval',
+          message: `Account @${regRes.data?.username || cleanUsername} (${cleanEmail})${
+            regRes.data?.requestCode ? ` [${regRes.data.requestCode}]` : ''
+          } has been queued with status PENDING. Once approved by an administrator, sign in using your email or username and password.`,
+        });
+        setMode('login');
+        setIdentifier(cleanEmail);
+        setPassword('');
+        setConfirmPassword('');
+        return;
+      }
+
+      if (regRes.status !== 0 && regRes.status !== 503) {
+        setError(regRes.error || 'Unable to register account.');
+        return;
+      }
+
+      // Direct Supabase fallback if backend API is unavailable
       const { data, error: signUpErr } = await supabase.auth.signUp({
         email: cleanEmail,
         password,
@@ -118,7 +162,13 @@ export function UserAuth({ onBack, onAuthenticated }: UserAuthProps) {
       });
 
       if (signUpErr) {
-        setError(signUpErr.message);
+        if (/rate limit|too many/i.test(signUpErr.message)) {
+          setError(
+            'Supabase email rate limit reached (2/hr on default SMTP). Retry later or ensure backend registration proxy is running.'
+          );
+        } else {
+          setError(signUpErr.message);
+        }
         return;
       }
 
@@ -129,7 +179,7 @@ export function UserAuth({ onBack, onAuthenticated }: UserAuthProps) {
       setNotice({
         type: 'pending',
         title: 'Registration Submitted — Awaiting Approval',
-        message: `Account @${cleanUsername} (${cleanEmail}) has been created with status PENDING. Verify your email (if required) and wait for administrator approval before signing in.`,
+        message: `Account @${cleanUsername} (${cleanEmail}) has been created with status PENDING. Wait for administrator approval before signing in.`,
       });
       setMode('login');
       setIdentifier(cleanEmail);
@@ -161,19 +211,13 @@ export function UserAuth({ onBack, onAuthenticated }: UserAuthProps) {
     }
 
     if (!rawId || !password) {
-      setError('Enter your registered email address and password.');
+      setError('Enter your registered email address (or username) and password.');
       return;
     }
 
-    if (!rawId.includes('@')) {
-      setError('Sign in with your registered email address.');
-      return;
-    }
-
-    const resolvedEmail = rawId.toLowerCase();
     setLoading(true);
     try {
-      // Primary path: Server-side auth proxy for authoritative failed-login detection, lockout, and IDS telemetry
+      // Primary path: Server-side auth proxy (supports email or username, approval email sync, lockout, and IDS)
       const proxyRes = await apiRequest<{
         ok?: boolean;
         profile?: UserProfile;
@@ -181,7 +225,11 @@ export function UserAuth({ onBack, onAuthenticated }: UserAuthProps) {
         session?: { access_token: string; refresh_token: string };
       }>('/api/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ email: resolvedEmail, password }),
+        body: JSON.stringify({
+          identifier: rawId,
+          email: rawId.includes('@') ? rawId.toLowerCase() : undefined,
+          password,
+        }),
       });
 
       if (proxyRes.ok && proxyRes.data?.profile && proxyRes.data.session) {
@@ -218,13 +266,32 @@ export function UserAuth({ onBack, onAuthenticated }: UserAuthProps) {
       }
 
       // Fallback when backend service role isn't configured (status 503 / 0)
+      let fallbackEmail = rawId.toLowerCase();
+      if (!rawId.includes('@')) {
+        const { data: resolved } = await supabase.rpc('resolve_login_email', {
+          p_identifier: rawId.replace(/^@/, ''),
+        });
+        if (typeof resolved === 'string' && resolved.includes('@')) {
+          fallbackEmail = resolved.toLowerCase();
+        } else {
+          setError('No account found for that username. Try signing in with your email address.');
+          return;
+        }
+      }
+
       const { data: signInData, error: signInErr } = await supabase.auth.signInWithPassword({
-        email: resolvedEmail,
+        email: fallbackEmail,
         password,
       });
 
       if (signInErr || !signInData.user) {
-        setError('Invalid email or password.');
+        if (signInErr && /email not confirmed/i.test(signInErr.message)) {
+          setError(
+            'Your email address is not yet confirmed in Supabase Auth, and the backend authentication gateway is offline. Verify your email or retry when the gateway is reachable.'
+          );
+        } else {
+          setError('Invalid email or password.');
+        }
         return;
       }
 
@@ -267,6 +334,11 @@ export function UserAuth({ onBack, onAuthenticated }: UserAuthProps) {
       return;
     }
 
+    if (recoveryCooldown > 0) {
+      setError(`Please wait ${recoveryCooldown}s before requesting another recovery email.`);
+      return;
+    }
+
     const cleanEmail = recoveryEmail.trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@')) {
       setError('Enter a valid email address.');
@@ -275,15 +347,61 @@ export function UserAuth({ onBack, onAuthenticated }: UserAuthProps) {
 
     setLoading(true);
     try {
+      const recoveryRes = await apiRequest<{
+        ok?: boolean;
+        cooldownSeconds?: number;
+        retryAfterSeconds?: number;
+        message?: string;
+      }>('/api/auth/password-recovery', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: cleanEmail,
+          redirectTo: window.location.origin,
+        }),
+      });
+
+      if (recoveryRes.ok) {
+        setRecoveryCooldown(recoveryRes.data?.cooldownSeconds || 60);
+        setNotice({
+          type: 'info',
+          title: 'Password Recovery Email Sent',
+          message:
+            recoveryRes.data?.message ||
+            `If an account exists for ${cleanEmail}, a secure recovery link has been dispatched. Open the link in this browser to set a new password.`,
+        });
+        return;
+      }
+
+      if (recoveryRes.status === 429) {
+        const retrySec = recoveryRes.data?.retryAfterSeconds || 60;
+        setRecoveryCooldown(retrySec);
+        setError(recoveryRes.error || `Rate limit active. Try again in ${retrySec}s.`);
+        return;
+      }
+
+      if (recoveryRes.status !== 0 && recoveryRes.status !== 503) {
+        setError(recoveryRes.error || 'Unable to dispatch password recovery email.');
+        return;
+      }
+
+      // Direct Supabase fallback if backend API is unavailable
       const { error: resetErr } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
         redirectTo: window.location.origin,
       });
 
       if (resetErr) {
-        setError(resetErr.message);
+        if (/rate limit|too many/i.test(resetErr.message)) {
+          setRecoveryCooldown(120);
+          setError(
+            'Email rate limit exceeded on Supabase built-in email service (2 emails/hour max). Wait before retrying or configure Custom SMTP in Supabase.'
+          );
+        } else {
+          setError(resetErr.message);
+        }
         return;
       }
 
+      setRecoveryCooldown(60);
       setNotice({
         type: 'info',
         title: 'Password Recovery Email Sent',
@@ -398,16 +516,16 @@ export function UserAuth({ onBack, onAuthenticated }: UserAuthProps) {
             <form onSubmit={handleLogin} className="space-y-4">
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  Email Address
+                  Email Address or Username
                 </label>
                 <div className="relative">
                   <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
                   <input
-                    type="email"
+                    type="text"
                     required
                     value={identifier}
                     onChange={(e) => setIdentifier(e.target.value)}
-                    placeholder="you@domain.com"
+                    placeholder="you@domain.com or username"
                     className="w-full pl-10 pr-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:border-cyan-500"
                   />
                 </div>
@@ -552,11 +670,13 @@ export function UserAuth({ onBack, onAuthenticated }: UserAuthProps) {
 
               <button
                 type="submit"
-                disabled={loading}
+                disabled={loading || recoveryCooldown > 0}
                 className="w-full py-3 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white font-semibold text-sm flex items-center justify-center gap-2"
               >
                 {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <KeyRound className="w-4 h-4" />}
-                Send Password Recovery Link
+                {recoveryCooldown > 0
+                  ? `Wait ${recoveryCooldown}s Before Retry`
+                  : 'Send Password Recovery Link'}
               </button>
             </form>
           )}

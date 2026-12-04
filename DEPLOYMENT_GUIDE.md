@@ -36,6 +36,9 @@ Optional AI enrichment:
 
 Without an AI key, the deterministic rule engine and built-in telemetry-grounded assistant guidance remain available.
 
+Optional reliable Password Recovery email delivery (recommended for production):
+- Supabase's built-in email service caps emails at ~2 per hour. To avoid `"Email rate limit exceeded"`, either configure **Custom SMTP** in **Supabase Dashboard → Authentication → SMTP Settings**, OR set `RESEND_API_KEY` and `RECOVERY_FROM_EMAIL` (e.g. `security@yourdomain.com`) in the backend's private environment variables.
+
 ## C. Local validation
 
 Run:

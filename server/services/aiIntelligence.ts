@@ -1,4 +1,5 @@
 import { getSupabaseAdmin } from '../lib/supabaseAdmin.js';
+import { analyzeRealIdsTelemetry, type RealIdsAnalysisSnapshot } from './idsService.js';
 
 export interface RiskFactor {
   code: string;
@@ -317,7 +318,7 @@ export async function askPersonalSecurityAssistant(params: {
       .limit(8),
     admin
       .from('user_sessions')
-      .select('session_fingerprint, ip_address, is_active, is_trusted, created_at')
+      .select('*')
       .eq('user_id', params.userId)
       .eq('is_active', true),
     admin.from('vault_items').select('*', { count: 'exact', head: true }).eq('user_id', params.userId),
@@ -416,6 +417,101 @@ export async function askPersonalSecurityAssistant(params: {
   };
 }
 
+export interface AdminIdsAnalysisResult {
+  snapshot: RealIdsAnalysisSnapshot;
+  summary: string;
+  recommendations: string[];
+  engineMode: 'groq_llm' | 'openai_llm' | 'deterministic_rule_engine';
+  modelUsed: string;
+}
+
+export async function computeAdminIdsIntelligenceAnalysis(
+  adminEmail: string,
+  windowHours = 24
+): Promise<AdminIdsAnalysisResult> {
+  const snapshot = await analyzeRealIdsTelemetry(windowHours);
+
+  const recommendations: string[] = [];
+  if (snapshot.confirmedThreatsCount > 0) {
+    recommendations.push(
+      `Triage ${snapshot.confirmedThreatsCount} confirmed threat incident(s) in IDS Alerts and verify whether offending IPs should remain blocked.`
+    );
+  }
+  const unblockedHighRiskIp = snapshot.topSuspiciousIps.find(
+    (ip) => !ip.isCurrentlyBlocked && (ip.blockedFirewallCount >= 2 || ip.openIdsAlerts >= 2)
+  );
+  if (unblockedHighRiskIp) {
+    recommendations.push(
+      `Review source IP ${unblockedHighRiskIp.ipAddress} (${unblockedHighRiskIp.totalEvents} recorded security events) for manual firewall blocklist containment.`
+    );
+  }
+  if (snapshot.potentialThreatsCount > 0) {
+    recommendations.push(
+      `Investigate ${snapshot.potentialThreatsCount} potential behavioral anomaly/anomalies (such as new-device or new-IP sign-ins) to confirm legitimate user activity.`
+    );
+  }
+  if (recommendations.length === 0) {
+    recommendations.push(
+      `No confirmed or potential intrusion threats were recorded in the last ${snapshot.windowHours}h. Continue real-time gateway monitoring.`
+    );
+  }
+
+  let summary = '';
+  if (snapshot.openAlertsCount === 0 && snapshot.blockedRequestsCount === 0 && snapshot.failedLoginsCount === 0) {
+    summary =
+      `Threat Level: NOMINAL (${snapshot.windowHours}h window). 0 open IDS alerts, 0 blocked firewall requests, and 0 failed authentication attempts were recorded in PostgreSQL telemetry.`;
+  } else {
+    summary =
+      `Threat Level: ${snapshot.threatLevel.toUpperCase()} (${snapshot.windowHours}h window). ` +
+      `Intelligent IDS classified ${snapshot.confirmedThreatsCount} confirmed threat(s) and ${snapshot.potentialThreatsCount} potential anomaly/anomalies across ` +
+      `${snapshot.openAlertsCount} open IDS alert(s), ${snapshot.blockedRequestsCount} blocked firewall request(s), and ${snapshot.failedLoginsCount} failed login attempt(s).` +
+      (snapshot.topSuspiciousIps.length > 0
+        ? ` Top active source IP: ${snapshot.topSuspiciousIps[0].ipAddress} (${snapshot.topSuspiciousIps[0].totalEvents} event(s), highest severity ${snapshot.topSuspiciousIps[0].highestSeverity.toUpperCase()}).`
+        : '');
+  }
+
+  const llm = await callConfiguredLlm({
+    systemPrompt:
+      `You are Chakravyuh AI Intelligent IDS Analyst assisting administrator ${adminEmail}. ` +
+      `Analyze strictly the VERIFIED_IDS_TELEMETRY JSON below. Explicitly distinguish CONFIRMED threats from POTENTIAL anomalies, cite exact recorded IPs/counts/timestamps if present, and NEVER fabricate alerts or statistics.\n\nVERIFIED_IDS_TELEMETRY:\n${JSON.stringify(
+        {
+          threatLevel: snapshot.threatLevel,
+          windowHours: snapshot.windowHours,
+          confirmedThreatsCount: snapshot.confirmedThreatsCount,
+          potentialThreatsCount: snapshot.potentialThreatsCount,
+          openAlertsCount: snapshot.openAlertsCount,
+          blockedRequestsCount: snapshot.blockedRequestsCount,
+          throttledRequestsCount: snapshot.throttledRequestsCount,
+          failedLoginsCount: snapshot.failedLoginsCount,
+          activeBlockedIpsCount: snapshot.activeBlockedIpsCount,
+          classifiedIncidents: snapshot.classifiedIncidents.slice(0, 10),
+          topSuspiciousIps: snapshot.topSuspiciousIps.slice(0, 5),
+        }
+      )}`,
+    userPrompt:
+      'Provide a concise 3-sentence executive threat summary distinguishing confirmed threats from potential anomalies and recommending immediate containment actions based strictly on the real events.',
+    maxTokens: 280,
+  });
+
+  if (llm) {
+    return {
+      snapshot,
+      summary: llm.text,
+      recommendations,
+      engineMode: llm.engineMode,
+      modelUsed: llm.modelUsed,
+    };
+  }
+
+  return {
+    snapshot,
+    summary,
+    recommendations,
+    engineMode: 'deterministic_rule_engine',
+    modelUsed: 'intelligent-ids-correlator-v2',
+  };
+}
+
 export async function askAdminSecurityAssistant(params: {
   adminEmail: string;
   question: string;
@@ -434,6 +530,7 @@ export async function askAdminSecurityAssistant(params: {
     { data: recentFw },
     { data: blockedIps },
     { data: lockdown },
+    idsSnapshot,
   ] = await Promise.all([
     admin.from('profiles').select('status, role, app_lock_enabled, webauthn_enabled'),
     admin.from('access_requests').select('username, email, status, created_at').eq('status', 'pending').limit(20),
@@ -442,15 +539,16 @@ export async function askAdminSecurityAssistant(params: {
       .select('alert_type, severity, source_ip, description, created_at')
       .eq('resolved', false)
       .order('created_at', { ascending: false })
-      .limit(15),
+      .limit(20),
     admin
       .from('firewall_events')
       .select('rule_triggered, action, severity, source_ip, endpoint, created_at')
       .neq('action', 'allowed')
       .order('created_at', { ascending: false })
-      .limit(15),
+      .limit(20),
     admin.from('blocked_ips').select('ip_address, reason').eq('is_active', true).limit(20),
     admin.from('system_security_state').select('emergency_lockdown, lockdown_reason').eq('id', 1).maybeSingle(),
+    analyzeRealIdsTelemetry(24),
   ]);
 
   const userList = profiles || [];
@@ -459,20 +557,28 @@ export async function askAdminSecurityAssistant(params: {
     approvedAccounts: userList.filter((u) => u.status === 'approved').length,
     pendingApprovals: (pendingRequests || []).length,
     suspendedOrRevoked: userList.filter((u) => u.status === 'revoked' || u.status === 'suspended').length,
+    idsThreatLevel: idsSnapshot.threatLevel,
+    confirmedThreatsCount: idsSnapshot.confirmedThreatsCount,
+    potentialThreatsCount: idsSnapshot.potentialThreatsCount,
     openIdsAlertsCount: (openAlerts || []).length,
+    failedLogins24h: idsSnapshot.failedLoginsCount,
+    topSuspiciousIps: idsSnapshot.topSuspiciousIps.slice(0, 5),
+    classifiedIncidents: idsSnapshot.classifiedIncidents.slice(0, 12),
     openIdsAlerts: openAlerts || [],
     recentBlockedFirewallEvents: recentFw || [],
     activeBlockedIps: blockedIps || [],
     emergencyLockdownActive: Boolean(lockdown?.emergency_lockdown),
+    monitoringLimitations: idsSnapshot.monitoringCapabilities.environmentLimitations,
   };
 
   const llm = await callConfiguredLlm({
     systemPrompt:
       `You are the Chakravyuh AI Governance Security Analyst assisting administrator ${params.adminEmail}. ` +
-      `Analyze only the real system-wide metadata provided below. You have zero access to user vault secrets. Never fabricate threats or traffic.\n\nSYSTEM_TELEMETRY:\n${JSON.stringify(summaryContext)}`,
+      `Analyze strictly the real system-wide metadata and Intelligent IDS classifications provided below. You have zero access to user vault secrets. ` +
+      `Always distinguish Confirmed Threats from Potential Threats, cite real timestamps/IPs when available, state honestly if zero threats exist, and never fabricate traffic or statistics.\n\nSYSTEM_TELEMETRY:\n${JSON.stringify(summaryContext)}`,
     userPrompt: params.question,
     history: params.history,
-    maxTokens: 380,
+    maxTokens: 420,
   });
 
   if (llm) {
@@ -483,17 +589,33 @@ export async function askAdminSecurityAssistant(params: {
     };
   }
 
+  const confirmedList = idsSnapshot.classifiedIncidents
+    .filter((i) => i.classification === 'confirmed_threat')
+    .slice(0, 3);
+  const potentialList = idsSnapshot.classifiedIncidents
+    .filter((i) => i.classification === 'potential_threat')
+    .slice(0, 2);
+
   const reply =
-    `System Governance Telemetry Summary: ${summaryContext.totalAccounts} total account(s) (${summaryContext.approvedAccounts} approved, ${summaryContext.pendingApprovals} pending approval, ${summaryContext.suspendedOrRevoked} suspended/revoked). ` +
-    `Security Posture: ${summaryContext.openIdsAlertsCount} open IDS alert(s), ${summaryContext.recentBlockedFirewallEvents.length} recent firewall interception(s), ${summaryContext.activeBlockedIps.length} active blocked IP(s). ` +
-    `Emergency Lockdown is currently ${summaryContext.emergencyLockdownActive ? 'ACTIVE' : 'INACTIVE'}.` +
-    (summaryContext.openIdsAlertsCount > 0
-      ? ` Priority Alert: [${summaryContext.openIdsAlerts[0].severity.toUpperCase()}] ${summaryContext.openIdsAlerts[0].alert_type} — ${summaryContext.openIdsAlerts[0].description}`
-      : ' No unresolved IDS alerts require immediate escalation.');
+    `Governance & Intelligent IDS Summary (${idsSnapshot.threatLevel.toUpperCase()}): ` +
+    `${summaryContext.totalAccounts} account(s) (${summaryContext.approvedAccounts} approved, ${summaryContext.pendingApprovals} pending, ${summaryContext.suspendedOrRevoked} suspended/revoked). ` +
+    `24h Real Telemetry: ${idsSnapshot.confirmedThreatsCount} confirmed threat(s), ${idsSnapshot.potentialThreatsCount} potential anomaly/anomalies, ` +
+    `${summaryContext.recentBlockedFirewallEvents.length} recent firewall interception(s), ${idsSnapshot.failedLoginsCount} failed login(s), ` +
+    `${summaryContext.activeBlockedIps.length} active blocked IP(s). Lockdown: ${summaryContext.emergencyLockdownActive ? 'ACTIVE' : 'INACTIVE'}.` +
+    (confirmedList.length > 0
+      ? `\nConfirmed Threats: ${confirmedList
+          .map((c) => `[${c.severity.toUpperCase()}] ${c.alertType} (IP ${c.sourceIp || 'unknown'} at ${new Date(c.createdAt).toLocaleString()})`)
+          .join(' | ')}`
+      : '\nConfirmed Threats: None detected.') +
+    (potentialList.length > 0
+      ? `\nPotential Anomalies: ${potentialList
+          .map((p) => `[${p.severity.toUpperCase()}] ${p.alertType}: ${p.description}`)
+          .join(' | ')}`
+      : '');
 
   return {
     reply,
     engineMode: 'deterministic_rule_engine',
-    modelUsed: 'deterministic-governance-v2',
+    modelUsed: 'deterministic-governance-v3',
   };
 }

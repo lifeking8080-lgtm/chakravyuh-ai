@@ -101,6 +101,7 @@ export function AccountSettings({
   const [recoveryEmail, setRecoveryEmail] = useState(settings?.emergency_recovery_email || '');
   const [savingProfile, setSavingProfile] = useState(false);
   const [sendingReset, setSendingReset] = useState(false);
+  const [resetCooldownSec, setResetCooldownSec] = useState(0);
   const [generatedRecoveryCodes, setGeneratedRecoveryCodes] = useState<string[] | null>(null);
   const [generatingCodes, setGeneratingCodes] = useState(false);
 
@@ -150,6 +151,14 @@ export function AccountSettings({
     isPlatformAuthenticatorAvailable().then(setWebauthnSupported);
     loadTotpFactors();
   }, []);
+
+  useEffect(() => {
+    if (resetCooldownSec <= 0) return;
+    const t = window.setInterval(() => {
+      setResetCooldownSec((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(t);
+  }, [resetCooldownSec]);
 
   const loadTotpFactors = async () => {
     try {
@@ -207,16 +216,71 @@ export function AccountSettings({
   };
 
   const handleSendPasswordReset = async () => {
+    if (resetCooldownSec > 0) {
+      setFeedback({
+        type: 'err',
+        text: `Please wait ${resetCooldownSec}s before requesting another password recovery email.`,
+      });
+      return;
+    }
     setFeedback(null);
     setSendingReset(true);
     try {
+      const res = await apiRequest<{
+        ok?: boolean;
+        cooldownSeconds?: number;
+        retryAfterSeconds?: number;
+        message?: string;
+      }>('/api/auth/password-recovery', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: profile.email,
+          redirectTo: window.location.origin,
+        }),
+      });
+
+      if (res.ok) {
+        setResetCooldownSec(res.data?.cooldownSeconds || 60);
+        setFeedback({
+          type: 'ok',
+          text:
+            res.data?.message ||
+            `Password recovery email sent to ${profile.email}. Check your inbox.`,
+        });
+        return;
+      }
+
+      if (res.status === 429) {
+        const retrySec = res.data?.retryAfterSeconds || 60;
+        setResetCooldownSec(retrySec);
+        setFeedback({
+          type: 'err',
+          text: res.error || `Email rate limit reached. Wait ${retrySec}s before retrying.`,
+        });
+        return;
+      }
+
+      if (res.status !== 0 && res.status !== 503) {
+        setFeedback({ type: 'err', text: res.error || 'Failed to send password recovery email.' });
+        return;
+      }
+
       const { error } = await supabase.auth.resetPasswordForEmail(profile.email, {
         redirectTo: window.location.origin,
       });
       if (error) {
-        setFeedback({ type: 'err', text: error.message });
+        if (/rate limit|too many/i.test(error.message)) {
+          setResetCooldownSec(120);
+          setFeedback({
+            type: 'err',
+            text: 'Supabase built-in email rate limit exceeded (2 emails/hour). Wait before retrying or configure Custom SMTP.',
+          });
+        } else {
+          setFeedback({ type: 'err', text: error.message });
+        }
         return;
       }
+      setResetCooldownSec(60);
       setFeedback({
         type: 'ok',
         text: `Password recovery email sent to ${profile.email}. Check your inbox.`,
@@ -896,12 +960,14 @@ export function AccountSettings({
               </p>
               <button
                 type="button"
-                disabled={sendingReset}
+                disabled={sendingReset || resetCooldownSec > 0}
                 onClick={handleSendPasswordReset}
-                className="px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-slate-800 hover:bg-cyan-600 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                className="px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-slate-800 hover:bg-cyan-600 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5"
               >
                 {sendingReset ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <KeyRound className="w-3.5 h-3.5" />}
-                Send Password Recovery Email
+                {resetCooldownSec > 0
+                  ? `Wait ${resetCooldownSec}s to Resend`
+                  : 'Send Password Recovery Email'}
               </button>
             </div>
 

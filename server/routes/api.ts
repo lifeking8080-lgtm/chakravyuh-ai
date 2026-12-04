@@ -12,13 +12,20 @@ import {
   getSystemLockdownState,
   setMemoryLockdownState,
 } from '../middleware/firewall.js';
-import { evaluateAuthenticationEvent } from '../services/idsService.js';
+import {
+  evaluateAuthenticationEvent,
+  recordFailedLoginForIds,
+  recordAndBroadcastIdsAlert,
+  analyzeRealIdsTelemetry,
+} from '../services/idsService.js';
 import {
   computeUserRiskAssessment,
   askPersonalSecurityAssistant,
   askAdminSecurityAssistant,
+  computeAdminIdsIntelligenceAnalysis,
   type AssistantMessage,
 } from '../services/aiIntelligence.js';
+import { realtimeBus } from '../services/realtimeBus.js';
 import {
   createWebAuthnChallenge,
   resolveRpId,
@@ -83,6 +90,164 @@ function clearLoginLockout(key: string) {
   loginLockouts.delete(key);
 }
 
+const recoveryCooldowns = new Map<string, number>();
+
+function checkRecoveryCooldown(key: string, cooldownSeconds = 60): {
+  onCooldown: boolean;
+  retryAfterSeconds: number;
+} {
+  const now = Date.now();
+  const expiresAt = recoveryCooldowns.get(key);
+  if (expiresAt && expiresAt > now) {
+    return {
+      onCooldown: true,
+      retryAfterSeconds: Math.ceil((expiresAt - now) / 1000),
+    };
+  }
+  if (recoveryCooldowns.size > 500) {
+    for (const [k, ts] of recoveryCooldowns.entries()) {
+      if (ts <= now) recoveryCooldowns.delete(k);
+    }
+  }
+  return { onCooldown: false, retryAfterSeconds: 0 };
+}
+
+function setRecoveryCooldown(key: string, cooldownSeconds = 60) {
+  recoveryCooldowns.set(key, Date.now() + cooldownSeconds * 1000);
+}
+
+function sanitizeProfileRecord<T extends Record<string, unknown>>(profile: T): Omit<
+  T,
+  | 'app_lock_pin_hash'
+  | 'app_lock_salt'
+  | 'vault_kdf_salt'
+  | 'vault_verifier_ciphertext'
+  | 'vault_verifier_iv'
+  | 'recovery_code_hash'
+  | 'recovery_code_salt'
+> {
+  const copy = { ...profile };
+  delete copy.app_lock_pin_hash;
+  delete copy.app_lock_salt;
+  delete copy.vault_kdf_salt;
+  delete copy.vault_verifier_ciphertext;
+  delete copy.vault_verifier_iv;
+  delete copy.recovery_code_hash;
+  delete copy.recovery_code_salt;
+  return copy;
+}
+
+async function resolveEmailForIdentifier(
+  admin: NonNullable<ReturnType<typeof getSupabaseAdmin>>,
+  rawIdentifier: string
+): Promise<string | null> {
+  const cleaned = rawIdentifier.trim().replace(/^@/, '').toLowerCase();
+  if (!cleaned) return null;
+  if (cleaned.includes('@')) {
+    return cleaned;
+  }
+  const { data } = await admin
+    .from('profiles')
+    .select('email')
+    .ilike('username', cleaned)
+    .maybeSingle();
+  return data?.email ? String(data.email).toLowerCase() : null;
+}
+
+async function ensureUserProfileAndRequest(params: {
+  admin: NonNullable<ReturnType<typeof getSupabaseAdmin>>;
+  userId: string;
+  email: string;
+  preferredUsername?: string;
+  userAgent?: string;
+  sourceIp?: string;
+  initialStatus?: 'pending' | 'approved' | 'rejected' | 'revoked' | 'suspended';
+}) {
+  const { admin, userId, email } = params;
+  const cleanEmail = email.trim().toLowerCase();
+  const baseUsername = (params.preferredUsername || cleanEmail.split('@')[0] || 'user')
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, '')
+    .slice(0, 20);
+  const candidateUsername =
+    baseUsername.length >= 3 ? baseUsername : `user_${userId.replace(/-/g, '').slice(0, 8)}`;
+
+  const { data: existingProfile } = await admin
+    .from('profiles')
+    .select('*')
+    .eq('id', userId)
+    .maybeSingle();
+
+  let profileRow = existingProfile;
+
+  if (!profileRow) {
+    let finalUsername = candidateUsername;
+    const { data: usernameTaken } = await admin
+      .from('profiles')
+      .select('id')
+      .eq('username', finalUsername)
+      .neq('id', userId)
+      .maybeSingle();
+
+    if (usernameTaken) {
+      finalUsername = `${candidateUsername.slice(0, 18)}_${userId.replace(/-/g, '').slice(0, 4)}`;
+    }
+
+    const { data: insertedProfile, error: upsertErr } = await admin
+      .from('profiles')
+      .upsert(
+        {
+          id: userId,
+          username: finalUsername,
+          email: cleanEmail,
+          role: 'user',
+          status: params.initialStatus || 'pending',
+        },
+        { onConflict: 'id' }
+      )
+      .select('*')
+      .single();
+
+    if (upsertErr) {
+      throw new Error(upsertErr.message);
+    }
+    profileRow = insertedProfile;
+  }
+
+  await admin
+    .from('user_settings')
+    .upsert({ user_id: userId, theme: 'system' }, { onConflict: 'user_id' });
+
+  const { data: existingReq } = await admin
+    .from('access_requests')
+    .select('*')
+    .eq('user_id', userId)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  let requestRow = existingReq;
+  if (!requestRow) {
+    const reqCode = `REQ-${userId.replace(/-/g, '').slice(0, 6).toUpperCase()}`;
+    const { data: insertedReq } = await admin
+      .from('access_requests')
+      .insert({
+        request_code: reqCode,
+        user_id: userId,
+        username: profileRow.username,
+        email: cleanEmail,
+        status: profileRow.status === 'approved' ? 'approved' : 'pending',
+        user_agent: (params.userAgent || 'Web Browser').slice(0, 180),
+        ip_address: params.sourceIp || null,
+      })
+      .select('*')
+      .maybeSingle();
+    requestRow = insertedReq;
+  }
+
+  return { profileRow, requestRow };
+}
+
 apiRouter.get('/health', async (_req, res) => {
   const lockdown = await getSystemLockdownState();
   const groqConfigured = Boolean(process.env.GROQ_API_KEY?.trim());
@@ -100,6 +265,112 @@ apiRouter.get('/health', async (_req, res) => {
   });
 });
 
+// Server-side registration proxy: creates auth user in pending approval state without burning email quota
+apiRouter.post('/auth/register', async (req, res) => {
+  const admin = getSupabaseAdmin();
+  if (!admin) {
+    res.status(503).json({
+      error: 'Backend Supabase configuration unavailable. Check SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.',
+    });
+    return;
+  }
+
+  const rawUsername = typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase() : '';
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const sourceIp = extractClientIp(req);
+  const userAgent = (req.headers['user-agent'] || 'Web Browser').slice(0, 180);
+
+  if (!/^[a-z0-9_]{3,24}$/.test(rawUsername)) {
+    res.status(400).json({
+      error: 'Username must be 3–24 characters using lowercase letters, numbers, or underscores.',
+    });
+    return;
+  }
+
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    res.status(400).json({ error: 'Enter a valid email address.' });
+    return;
+  }
+
+  if (password.length < 8) {
+    res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+    return;
+  }
+
+  const { data: existingByEmail } = await admin
+    .from('profiles')
+    .select('id, status')
+    .ilike('email', email)
+    .maybeSingle();
+  if (existingByEmail) {
+    res.status(409).json({
+      error: `An account with ${email} is already registered (status: ${existingByEmail.status}).`,
+    });
+    return;
+  }
+
+  const { data: existingByUsername } = await admin
+    .from('profiles')
+    .select('id')
+    .ilike('username', rawUsername)
+    .maybeSingle();
+  if (existingByUsername) {
+    res.status(409).json({ error: `Username @${rawUsername} is already taken.` });
+    return;
+  }
+
+  const { data: created, error: createErr } = await admin.auth.admin.createUser({
+    email,
+    password,
+    email_confirm: false,
+    user_metadata: {
+      username: rawUsername,
+      user_agent: userAgent,
+    },
+  });
+
+  if (createErr || !created?.user) {
+    const msg = createErr?.message || 'Unable to register account.';
+    const status = /already|exists|registered/i.test(msg) ? 409 : 400;
+    res.status(status).json({ error: msg });
+    return;
+  }
+
+  try {
+    const { profileRow, requestRow } = await ensureUserProfileAndRequest({
+      admin,
+      userId: created.user.id,
+      email,
+      preferredUsername: rawUsername,
+      userAgent,
+      sourceIp,
+      initialStatus: 'pending',
+    });
+
+    const safeProfile = sanitizeProfileRecord(profileRow);
+    if (requestRow) {
+      realtimeBus.emitAdminEvent('access_request', requestRow as Record<string, unknown>);
+    }
+    realtimeBus.emitAdminEvent('user_updated', {
+      action: 'registered',
+      profile: safeProfile,
+    });
+
+    res.status(201).json({
+      ok: true,
+      status: 'pending',
+      username: profileRow.username,
+      email: profileRow.email,
+      requestCode: requestRow?.request_code || null,
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Account created but profile initialization failed.',
+    });
+  }
+});
+
 // Server-side sign-in proxy with failed-login detection, temporary lockout, and IDS alerting
 apiRouter.post('/auth/login', async (req, res) => {
   const admin = getSupabaseAdmin();
@@ -111,17 +382,24 @@ apiRouter.post('/auth/login', async (req, res) => {
     return;
   }
 
-  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const rawIdentifier =
+    typeof req.body?.identifier === 'string' && req.body.identifier.trim()
+      ? req.body.identifier.trim()
+      : typeof req.body?.email === 'string'
+      ? req.body.email.trim()
+      : '';
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   const sourceIp = extractClientIp(req);
   const userAgent = (req.headers['user-agent'] || 'unknown').slice(0, 180);
 
-  if (!email || !password) {
-    res.status(400).json({ error: 'Email and password are required.' });
+  if (!rawIdentifier || !password) {
+    res.status(400).json({ error: 'Email/username and password are required.' });
     return;
   }
 
-  const lockoutKey = `user:${sourceIp}:${email}`;
+  const resolvedEmail = await resolveEmailForIdentifier(admin, rawIdentifier);
+  const trackingIdentifier = resolvedEmail || rawIdentifier.toLowerCase();
+  const lockoutKey = `user:${sourceIp}:${trackingIdentifier}`;
   const lockStatus = checkLoginLockout(lockoutKey);
   if (lockStatus.locked) {
     res.setHeader('Retry-After', String(lockStatus.retryAfterSeconds));
@@ -132,10 +410,74 @@ apiRouter.post('/auth/login', async (req, res) => {
     return;
   }
 
-  const { data: signInData, error: signInErr } = await authClient.auth.signInWithPassword({
-    email,
+  if (!resolvedEmail) {
+    const tracker = recordLoginFailure(lockoutKey, 5, 5 * 60_000);
+    const { data: failedLog } = await admin
+      .from('login_history')
+      .insert({
+        user_id: null,
+        email: trackingIdentifier,
+        username: rawIdentifier.replace(/^@/, '').toLowerCase(),
+        success: false,
+        auth_method: 'password',
+        ip_address: sourceIp,
+        user_agent: userAgent,
+        failure_reason: 'Unknown username identifier',
+      })
+      .select('*')
+      .single();
+
+    if (failedLog) {
+      realtimeBus.emitAdminEvent('login_event', failedLog as Record<string, unknown>);
+    }
+    await recordFailedLoginForIds({ sourceIp, email: trackingIdentifier });
+
+    if (tracker.lockedNow) {
+      res.setHeader('Retry-After', String(tracker.retryAfterSeconds));
+      res.status(429).json({
+        error: `Too many failed sign-in attempts. Locked for ${tracker.retryAfterSeconds}s.`,
+        retryAfterSeconds: tracker.retryAfterSeconds,
+      });
+      return;
+    }
+
+    res.status(401).json({ error: 'Invalid email or password.' });
+    return;
+  }
+
+  let { data: signInData, error: signInErr } = await authClient.auth.signInWithPassword({
+    email: resolvedEmail,
     password,
   });
+
+  // If Supabase rejects with "Email not confirmed", check PostgreSQL approval status:
+  // admin-approved users must be able to log in seamlessly even if confirmation emails hit SMTP caps.
+  if (signInErr && /email not confirmed/i.test(signInErr.message)) {
+    const { data: matchedProfile } = await admin
+      .from('profiles')
+      .select('*')
+      .ilike('email', resolvedEmail)
+      .maybeSingle();
+
+    if (matchedProfile && matchedProfile.status !== 'approved') {
+      res.status(403).json({
+        error: `Account status is '${matchedProfile.status}'.`,
+        status: matchedProfile.status,
+        profile: sanitizeProfileRecord(matchedProfile),
+      });
+      return;
+    }
+
+    if (matchedProfile && matchedProfile.status === 'approved') {
+      await admin.auth.admin.updateUserById(matchedProfile.id, { email_confirm: true });
+      const retry = await authClient.auth.signInWithPassword({
+        email: resolvedEmail,
+        password,
+      });
+      signInData = retry.data;
+      signInErr = retry.error;
+    }
+  }
 
   if (signInErr || !signInData.user || !signInData.session) {
     const tracker = recordLoginFailure(lockoutKey, 5, 5 * 60_000);
@@ -143,42 +485,41 @@ apiRouter.post('/auth/login', async (req, res) => {
     const { data: matchedProfile } = await admin
       .from('profiles')
       .select('id, username')
-      .ilike('email', email)
+      .ilike('email', resolvedEmail)
       .maybeSingle();
 
-    await admin.from('login_history').insert({
-      user_id: matchedProfile?.id || null,
-      email,
-      username: matchedProfile?.username || null,
-      success: false,
-      auth_method: 'password',
-      ip_address: sourceIp,
-      user_agent: userAgent,
-      failure_reason: signInErr?.message || 'Invalid email or password',
-    });
+    const { data: failedRow } = await admin
+      .from('login_history')
+      .insert({
+        user_id: matchedProfile?.id || null,
+        email: resolvedEmail,
+        username: matchedProfile?.username || null,
+        success: false,
+        auth_method: 'password',
+        ip_address: sourceIp,
+        user_agent: userAgent,
+        failure_reason: signInErr?.message || 'Invalid email or password',
+      })
+      .select('*')
+      .single();
+
+    if (failedRow) {
+      realtimeBus.emitAdminEvent('login_event', failedRow as Record<string, unknown>);
+    }
+
+    await recordFailedLoginForIds({ sourceIp, email: resolvedEmail });
 
     if (tracker.failures >= 3) {
-      await admin.from('ids_alerts').insert({
-        user_id: matchedProfile?.id || null,
-        alert_type: 'IDS_BRUTE_FORCE_ATTEMPT',
+      await recordAndBroadcastIdsAlert({
+        userId: matchedProfile?.id || null,
+        alertType: 'IDS_BRUTE_FORCE_ATTEMPT',
         severity: tracker.failures >= 5 ? 'critical' : 'high',
-        source_ip: sourceIp,
-        description: `Detected ${tracker.failures} failed login attempts for ${email} from IP ${sourceIp}.`,
-        action_taken: tracker.lockedNow
+        sourceIp,
+        description: `Detected ${tracker.failures} failed login attempts for ${resolvedEmail} from IP ${sourceIp}.`,
+        actionTaken: tracker.lockedNow
           ? 'Temporary authentication lockout enforced (5 minutes)'
-          : 'Failed attempts logged and escalated to IDS',
-        metadata: { email, failures: tracker.failures },
-      });
-
-      await admin.from('security_events').insert({
-        user_id: matchedProfile?.id || null,
-        layer: 'ids',
-        event_type: 'IDS_BRUTE_FORCE_DETECTED',
-        status: 'error',
-        severity: tracker.failures >= 5 ? 'critical' : 'high',
-        actor: matchedProfile?.username || email,
-        details: `IDS recorded ${tracker.failures} failed authentication attempts from ${sourceIp}.`,
-        ip_address: sourceIp,
+          : 'Failed attempts logged and escalated to real-time IDS',
+        metadata: { email: resolvedEmail, failures: tracker.failures },
       });
     }
 
@@ -201,7 +542,7 @@ apiRouter.post('/auth/login', async (req, res) => {
     .from('profiles')
     .select('*')
     .eq('id', signInData.user.id)
-    .single();
+    .maybeSingle();
 
   if (profErr || !profile) {
     res.status(403).json({ error: 'Account profile record is missing. Contact an administrator.' });
@@ -212,7 +553,7 @@ apiRouter.post('/auth/login', async (req, res) => {
     res.status(403).json({
       error: `Account status is '${profile.status}'.`,
       status: profile.status,
-      profile,
+      profile: sanitizeProfileRecord(profile),
     });
     return;
   }
@@ -225,15 +566,23 @@ apiRouter.post('/auth/login', async (req, res) => {
     is_active: true,
   });
 
-  await admin.from('login_history').insert({
-    user_id: profile.id,
-    email: profile.email,
-    username: profile.username,
-    success: true,
-    auth_method: 'password',
-    ip_address: sourceIp,
-    user_agent: userAgent,
-  });
+  const { data: loginRow } = await admin
+    .from('login_history')
+    .insert({
+      user_id: profile.id,
+      email: profile.email,
+      username: profile.username,
+      success: true,
+      auth_method: 'password',
+      ip_address: sourceIp,
+      user_agent: userAgent,
+    })
+    .select('*')
+    .single();
+
+  if (loginRow) {
+    realtimeBus.emitAdminEvent('login_event', loginRow as Record<string, unknown>);
+  }
 
   await evaluateAuthenticationEvent({
     userId: profile.id,
@@ -251,6 +600,167 @@ apiRouter.post('/auth/login', async (req, res) => {
       access_token: signInData.session.access_token,
       refresh_token: signInData.session.refresh_token,
     },
+  });
+});
+
+// Password recovery endpoint with per-email/IP cooldown, optional Resend delivery, and clear rate-limit guidance
+apiRouter.post('/auth/password-recovery', async (req, res) => {
+  const admin = getSupabaseAdmin();
+  const authClient = createEphemeralAuthClient();
+  if (!admin || !authClient) {
+    res.status(503).json({
+      error: 'Backend Supabase configuration unavailable.',
+    });
+    return;
+  }
+
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const sourceIp = extractClientIp(req);
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    res.status(400).json({ error: 'Enter a valid registered email address.' });
+    return;
+  }
+
+  const emailCooldown = checkRecoveryCooldown(`email:${email}`, 60);
+  const ipCooldown = checkRecoveryCooldown(`ip:${sourceIp}`, 30);
+  const activeRetry = Math.max(emailCooldown.retryAfterSeconds, ipCooldown.retryAfterSeconds);
+  if (emailCooldown.onCooldown || ipCooldown.onCooldown) {
+    res.setHeader('Retry-After', String(activeRetry));
+    res.status(429).json({
+      error: `Please wait ${activeRetry}s before requesting another password recovery email.`,
+      retryAfterSeconds: activeRetry,
+    });
+    return;
+  }
+
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  const corsOrigin = (process.env.CORS_ORIGIN || '').split(',')[0]?.trim() || '';
+  const requestedRedirect = typeof req.body?.redirectTo === 'string' ? req.body.redirectTo.trim() : '';
+  let safeRedirectTo = originHeader || corsOrigin || undefined;
+  if (requestedRedirect) {
+    try {
+      const parsed = new URL(requestedRedirect);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        safeRedirectTo = parsed.origin;
+      }
+    } catch {
+      // Ignore malformed redirect
+    }
+  }
+
+  setRecoveryCooldown(`email:${email}`, 60);
+  setRecoveryCooldown(`ip:${sourceIp}`, 20);
+
+  const resendApiKey = process.env.RESEND_API_KEY?.trim();
+  const fromEmail = process.env.RECOVERY_FROM_EMAIL?.trim();
+
+  if (resendApiKey && fromEmail) {
+    const { data: linkData, error: linkErr } = await admin.auth.admin.generateLink({
+      type: 'recovery',
+      email,
+      options: safeRedirectTo ? { redirectTo: safeRedirectTo } : undefined,
+    });
+
+    if (!linkErr && linkData?.properties?.action_link) {
+      try {
+        const mailRes = await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${resendApiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            from: fromEmail,
+            to: [email],
+            subject: 'Chakravyuh AI — Password Recovery Request',
+            html: `<p>A password recovery link was requested for your Chakravyuh AI account.</p><p><a href="${linkData.properties.action_link}">Reset Your Password</a></p><p>If you did not request this, ignore this email.</p>`,
+          }),
+        });
+        if (mailRes.ok) {
+          const { data: secRow } = await admin
+            .from('security_events')
+            .insert({
+              layer: 'auth',
+              event_type: 'PASSWORD_RECOVERY_DISPATCHED',
+              status: 'success',
+              severity: 'low',
+              actor: email,
+              details: 'Password recovery email dispatched via custom transactional provider.',
+              ip_address: sourceIp,
+            })
+            .select('*')
+            .single();
+          if (secRow) realtimeBus.emitAdminEvent('security_event', secRow as Record<string, unknown>);
+
+          res.json({
+            ok: true,
+            provider: 'custom_transactional',
+            cooldownSeconds: 60,
+            message: `If an account exists for ${email}, a recovery link has been sent.`,
+          });
+          return;
+        }
+      } catch {
+        // Fall through to standard Supabase recovery call
+      }
+    }
+  }
+
+  // Standard Supabase Auth recovery dispatch with 1 transient retry (never retrying on 429 rate limits)
+  let resetErr: { message: string; status?: number } | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await authClient.auth.resetPasswordForEmail(
+      email,
+      safeRedirectTo ? { redirectTo: safeRedirectTo } : undefined
+    );
+    resetErr = result.error;
+    if (!resetErr) break;
+    const isRateLimit =
+      resetErr.status === 429 ||
+      /rate limit|too many requests|over_email_send_rate_limit/i.test(resetErr.message);
+    if (isRateLimit || attempt === 1) break;
+    await new Promise((r) => setTimeout(r, 400));
+  }
+
+  if (resetErr) {
+    const isRateLimit =
+      resetErr.status === 429 ||
+      /rate limit|too many requests|over_email_send_rate_limit/i.test(resetErr.message);
+    if (isRateLimit) {
+      setRecoveryCooldown(`email:${email}`, 120);
+      res.setHeader('Retry-After', '120');
+      res.status(429).json({
+        error:
+          'Email rate limit exceeded on Supabase’s built-in email service (default limit: 2 emails/hour). Wait before retrying, or configure Custom SMTP in Supabase Authentication → SMTP Settings (or set RESEND_API_KEY + RECOVERY_FROM_EMAIL on the backend).',
+        retryAfterSeconds: 120,
+        rateLimitedByProvider: true,
+      });
+      return;
+    }
+    res.status(400).json({ error: resetErr.message });
+    return;
+  }
+
+  const { data: secRow } = await admin
+    .from('security_events')
+    .insert({
+      layer: 'auth',
+      event_type: 'PASSWORD_RECOVERY_REQUESTED',
+      status: 'success',
+      severity: 'low',
+      actor: email,
+      details: 'Password recovery email requested via Supabase Auth.',
+      ip_address: sourceIp,
+    })
+    .select('*')
+    .single();
+  if (secRow) realtimeBus.emitAdminEvent('security_event', secRow as Record<string, unknown>);
+
+  res.json({
+    ok: true,
+    provider: 'supabase_auth',
+    cooldownSeconds: 60,
+    message: `If an account exists for ${email}, a password recovery link has been sent.`,
   });
 });
 
@@ -299,26 +809,34 @@ apiRouter.post('/auth/admin-login', async (req, res) => {
       .ilike('email', email)
       .maybeSingle();
 
-    await admin.from('login_history').insert({
-      user_id: matchedProfile?.id || null,
-      email,
-      username: matchedProfile?.username || null,
-      success: false,
-      auth_method: 'admin_password',
-      ip_address: sourceIp,
-      user_agent: userAgent,
-      failure_reason: 'Invalid administrator credentials',
-    });
+    const { data: failedAdminLogin } = await admin
+      .from('login_history')
+      .insert({
+        user_id: matchedProfile?.id || null,
+        email,
+        username: matchedProfile?.username || null,
+        success: false,
+        auth_method: 'admin_password',
+        ip_address: sourceIp,
+        user_agent: userAgent,
+        failure_reason: 'Invalid administrator credentials',
+      })
+      .select('*')
+      .single();
 
-    await admin.from('ids_alerts').insert({
-      user_id: matchedProfile?.id || null,
-      alert_type: 'IDS_ADMIN_AUTH_FAILURE',
+    if (failedAdminLogin) {
+      realtimeBus.emitAdminEvent('login_event', failedAdminLogin as Record<string, unknown>);
+    }
+
+    await recordAndBroadcastIdsAlert({
+      userId: matchedProfile?.id || null,
+      alertType: 'IDS_ADMIN_AUTH_FAILURE',
       severity: tracker.lockedNow ? 'critical' : 'high',
-      source_ip: sourceIp,
+      sourceIp,
       description: `Failed administrator portal login attempt #${tracker.failures} for ${email} from IP ${sourceIp}.`,
-      action_taken: tracker.lockedNow
+      actionTaken: tracker.lockedNow
         ? 'Temporary 10-minute admin portal lockout enforced'
-        : 'Logged to IDS telemetry',
+        : 'Logged to real-time IDS telemetry',
       metadata: { email, failures: tracker.failures },
     });
 
@@ -342,13 +860,13 @@ apiRouter.post('/auth/admin-login', async (req, res) => {
     .single();
 
   if (profErr || !profile || profile.role !== 'admin' || profile.status !== 'approved') {
-    await admin.from('ids_alerts').insert({
-      user_id: signInData.user.id,
-      alert_type: 'IDS_UNAUTHORIZED_ADMIN_PORTAL_ATTEMPT',
+    await recordAndBroadcastIdsAlert({
+      userId: signInData.user.id,
+      alertType: 'IDS_UNAUTHORIZED_ADMIN_PORTAL_ATTEMPT',
       severity: 'critical',
-      source_ip: sourceIp,
+      sourceIp,
       description: `Non-admin account ${email} attempted to authenticate into the Administrator Governance Portal.`,
-      action_taken: 'Blocked with HTTP 403 and logged to IDS',
+      actionTaken: 'Blocked with HTTP 403 and logged to real-time IDS',
       metadata: { email, role: profile?.role || 'unknown', status: profile?.status || 'unknown' },
     });
 
@@ -367,15 +885,23 @@ apiRouter.post('/auth/admin-login', async (req, res) => {
     .select('id, credential_id, device_label')
     .eq('user_id', profile.id);
 
-  await admin.from('login_history').insert({
-    user_id: profile.id,
-    email: profile.email,
-    username: profile.username,
-    success: true,
-    auth_method: 'admin_password',
-    ip_address: sourceIp,
-    user_agent: userAgent,
-  });
+  const { data: adminLoginRow } = await admin
+    .from('login_history')
+    .insert({
+      user_id: profile.id,
+      email: profile.email,
+      username: profile.username,
+      success: true,
+      auth_method: 'admin_password',
+      ip_address: sourceIp,
+      user_agent: userAgent,
+    })
+    .select('*')
+    .single();
+
+  if (adminLoginRow) {
+    realtimeBus.emitAdminEvent('login_event', adminLoginRow as Record<string, unknown>);
+  }
 
   await admin.from('admin_audit_logs').insert({
     admin_id: profile.id,
@@ -899,44 +1425,116 @@ apiRouter.post('/admin/ai-assistant', requireAdmin, async (req: AuthenticatedReq
   }
 });
 
+// Real-time Server-Sent Events (SSE) stream for Admin Portal live telemetry
+apiRouter.get('/admin/events/stream', requireAdmin, async (req: AuthenticatedRequest, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') {
+    res.flushHeaders();
+  }
+
+  const lockdown = await getSystemLockdownState();
+  const initialPayload = JSON.stringify({
+    kind: 'connected',
+    timestamp: new Date().toISOString(),
+    payload: { lockdown, adminEmail: req.authUser!.email },
+  });
+  res.write(`event: connected\ndata: ${initialPayload}\n\n`);
+
+  const unsubscribe = realtimeBus.subscribeAdmin((evt) => {
+    try {
+      res.write(`id: ${evt.id}\nevent: ${evt.kind}\ndata: ${JSON.stringify(evt)}\n\n`);
+    } catch {
+      // Stream closed
+    }
+  });
+
+  const keepaliveTimer = setInterval(() => {
+    try {
+      res.write(`: keepalive ${Date.now()}\n\n`);
+    } catch {
+      // Ignore closed stream
+    }
+  }, 25_000);
+
+  req.on('close', () => {
+    clearInterval(keepaliveTimer);
+    unsubscribe();
+  });
+});
+
+apiRouter.get('/admin/ids/analysis', requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const windowHours = Number(req.query.windowHours) || 24;
+  try {
+    const snapshot = await analyzeRealIdsTelemetry(windowHours);
+    res.json(snapshot);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to analyze IDS telemetry.' });
+  }
+});
+
+apiRouter.post('/admin/ids/analyze', requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const windowHours = Number(req.body?.windowHours) || 24;
+  try {
+    const analysis = await computeAdminIdsIntelligenceAnalysis(req.authUser!.email, windowHours);
+    res.json(analysis);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Intelligent IDS analysis failed.' });
+  }
+});
+
 apiRouter.get('/admin/overview', requireAdmin, async (_req: AuthenticatedRequest, res) => {
   const admin = getSupabaseAdmin()!;
 
   const [
-    { data: users },
-    { data: requests },
-    { data: idsAlerts },
-    { data: firewallEvents },
-    { data: blockedIps },
-    { data: loginHistory },
-    { data: auditLogs },
-    { data: securityEvents },
+    profilesRes,
+    requestsRes,
+    idsAlertsRes,
+    firewallEventsRes,
+    blockedIpsRes,
+    loginHistoryRes,
+    auditLogsRes,
+    securityEventsRes,
     lockdown,
+    idsAnalysis,
   ] = await Promise.all([
-    admin
-      .from('profiles')
-      .select('id, username, email, display_name, role, status, webauthn_enabled, app_lock_enabled, created_at, approved_at, revoked_at')
-      .order('created_at', { ascending: false }),
-    admin.from('access_requests').select('*').order('created_at', { ascending: false }).limit(100),
-    admin.from('ids_alerts').select('*').order('created_at', { ascending: false }).limit(100),
-    admin.from('firewall_events').select('*').order('created_at', { ascending: false }).limit(120),
+    admin.from('profiles').select('*').order('created_at', { ascending: false }),
+    admin.from('access_requests').select('*').order('created_at', { ascending: false }).limit(150),
+    admin.from('ids_alerts').select('*').order('created_at', { ascending: false }).limit(150),
+    admin.from('firewall_events').select('*').order('created_at', { ascending: false }).limit(150),
     admin.from('blocked_ips').select('*').order('created_at', { ascending: false }).limit(100),
-    admin.from('login_history').select('*').order('created_at', { ascending: false }).limit(100),
+    admin.from('login_history').select('*').order('created_at', { ascending: false }).limit(120),
     admin.from('admin_audit_logs').select('*').order('created_at', { ascending: false }).limit(100),
-    admin.from('security_events').select('*').order('created_at', { ascending: false }).limit(100),
+    admin.from('security_events').select('*').order('created_at', { ascending: false }).limit(120),
     getSystemLockdownState(),
+    analyzeRealIdsTelemetry(24),
   ]);
 
+  if (profilesRes.error) {
+    res.status(500).json({ error: `Failed to query registered users: ${profilesRes.error.message}` });
+    return;
+  }
+
+  const dedupedUsersMap = new Map<string, ReturnType<typeof sanitizeProfileRecord>>();
+  for (const row of profilesRes.data || []) {
+    if (row && typeof row.id === 'string' && !dedupedUsersMap.has(row.id)) {
+      dedupedUsersMap.set(row.id, sanitizeProfileRecord(row as Record<string, unknown>));
+    }
+  }
+
   res.json({
-    users: users || [],
-    requests: requests || [],
-    idsAlerts: idsAlerts || [],
-    firewallEvents: firewallEvents || [],
-    blockedIps: blockedIps || [],
-    loginHistory: loginHistory || [],
-    auditLogs: auditLogs || [],
-    securityEvents: securityEvents || [],
+    users: Array.from(dedupedUsersMap.values()),
+    requests: requestsRes.data || [],
+    idsAlerts: idsAlertsRes.data || [],
+    firewallEvents: firewallEventsRes.data || [],
+    blockedIps: blockedIpsRes.data || [],
+    loginHistory: loginHistoryRes.data || [],
+    auditLogs: auditLogsRes.data || [],
+    securityEvents: securityEventsRes.data || [],
     systemLockdown: lockdown,
+    idsAnalysis,
   });
 });
 
@@ -965,6 +1563,7 @@ apiRouter.post('/admin/lockdown', requireAdmin, async (req: AuthenticatedRequest
   };
 
   setMemoryLockdownState(nextState);
+  realtimeBus.emitAdminEvent('lockdown_updated', nextState);
 
   try {
     await admin.from('system_security_state').upsert({
@@ -1003,16 +1602,21 @@ apiRouter.post('/admin/lockdown', requireAdmin, async (req: AuthenticatedRequest
     details: `${req.authUser!.email} ${enabled ? 'activated' : 'lifted'} Emergency Security Lockdown: ${reason}`,
   });
 
-  await admin.from('security_events').insert({
-    user_id: req.authUser!.id,
-    layer: 'firewall',
-    event_type: enabled ? 'EMERGENCY_LOCKDOWN_ON' : 'EMERGENCY_LOCKDOWN_OFF',
-    status: enabled ? 'error' : 'success',
-    severity: enabled ? 'critical' : 'low',
-    actor: req.authUser!.email,
-    details: reason,
-    ip_address: extractClientIp(req),
-  });
+  const { data: secRow } = await admin
+    .from('security_events')
+    .insert({
+      user_id: req.authUser!.id,
+      layer: 'firewall',
+      event_type: enabled ? 'EMERGENCY_LOCKDOWN_ON' : 'EMERGENCY_LOCKDOWN_OFF',
+      status: enabled ? 'error' : 'success',
+      severity: enabled ? 'critical' : 'low',
+      actor: req.authUser!.email,
+      details: reason,
+      ip_address: extractClientIp(req),
+    })
+    .select('*')
+    .single();
+  if (secRow) realtimeBus.emitAdminEvent('security_event', secRow as Record<string, unknown>);
 
   res.json({ ok: true, systemLockdown: nextState });
 });
@@ -1046,55 +1650,100 @@ apiRouter.post('/admin/users/:userId/status', requireAdmin, async (req: Authenti
     return;
   }
 
-  const { data: targetProfile } = await admin
+  let { data: targetProfile } = await admin
     .from('profiles')
-    .select('id, username, email, role')
+    .select('*')
     .eq('id', userId)
-    .single();
+    .maybeSingle();
 
+  // Self-heal missing profile rows if trigger handle_new_user did not fire during registration
   if (!targetProfile) {
-    res.status(404).json({ error: 'Target user profile not found.' });
-    return;
+    const [{ data: authLookup }, { data: reqLookup }] = await Promise.all([
+      admin.auth.admin.getUserById(userId),
+      admin
+        .from('access_requests')
+        .select('username, email')
+        .eq('user_id', userId)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+    ]);
+
+    const resolvedEmail = authLookup?.user?.email || reqLookup?.email;
+    if (!resolvedEmail) {
+      res.status(404).json({ error: 'Target user account does not exist in authentication records.' });
+      return;
+    }
+
+    const ensured = await ensureUserProfileAndRequest({
+      admin,
+      userId,
+      email: resolvedEmail,
+      preferredUsername:
+        reqLookup?.username ||
+        (authLookup?.user?.user_metadata?.username as string | undefined) ||
+        undefined,
+      initialStatus: 'pending',
+    });
+    targetProfile = ensured.profileRow;
   }
 
+  const nowIso = new Date().toISOString();
   const updatePayload: Record<string, unknown> = { status };
   if (status === 'approved') {
-    updatePayload.approved_at = new Date().toISOString();
+    updatePayload.approved_at = nowIso;
     updatePayload.revoked_at = null;
   } else if (status === 'revoked' || status === 'suspended') {
-    updatePayload.revoked_at = new Date().toISOString();
+    updatePayload.revoked_at = nowIso;
     await admin
       .from('user_sessions')
-      .update({ is_active: false, revoked_at: new Date().toISOString() })
+      .update({ is_active: false, revoked_at: nowIso })
       .eq('user_id', userId)
       .eq('is_active', true);
   }
 
-  const { error: updateErr } = await admin.from('profiles').update(updatePayload).eq('id', userId);
-  if (updateErr) {
-    res.status(500).json({ error: updateErr.message });
+  const { data: updatedProfile, error: updateErr } = await admin
+    .from('profiles')
+    .update(updatePayload)
+    .eq('id', userId)
+    .select('*')
+    .single();
+
+  if (updateErr || !updatedProfile) {
+    res.status(500).json({ error: updateErr?.message || 'Failed to update profile status.' });
     return;
   }
 
+  // Confirm user email automatically upon explicit administrator approval so approved users can log in reliably
+  if (status === 'approved') {
+    await admin.auth.admin.updateUserById(userId, { email_confirm: true }).catch(() => null);
+  }
+
+  let updatedRequest: Record<string, unknown> | null = null;
   if (requestId && (status === 'approved' || status === 'rejected')) {
-    await admin
+    const { data: reqRow } = await admin
       .from('access_requests')
       .update({
         status,
         reviewed_by: req.authUser!.id,
-        reviewed_at: new Date().toISOString(),
+        reviewed_at: nowIso,
       })
-      .eq('id', requestId);
+      .eq('id', requestId)
+      .select('*')
+      .maybeSingle();
+    updatedRequest = reqRow;
   } else if (status === 'approved' || status === 'rejected') {
-    await admin
+    const { data: reqRows } = await admin
       .from('access_requests')
       .update({
         status,
         reviewed_by: req.authUser!.id,
-        reviewed_at: new Date().toISOString(),
+        reviewed_at: nowIso,
       })
       .eq('user_id', userId)
-      .eq('status', 'pending');
+      .eq('status', 'pending')
+      .select('*');
+    updatedRequest = reqRows?.[0] || null;
   }
 
   await admin.from('admin_audit_logs').insert({
@@ -1106,17 +1755,33 @@ apiRouter.post('/admin/users/:userId/status', requireAdmin, async (req: Authenti
     details: `Administrator ${req.authUser!.email} changed @${targetProfile.username} status to ${status}.`,
   });
 
-  await admin.from('security_events').insert({
-    user_id: targetProfile.id,
-    layer: 'auth',
-    event_type: `ACCOUNT_${status.toUpperCase()}`,
-    status: status === 'approved' ? 'success' : 'warning',
-    severity: status === 'revoked' || status === 'suspended' ? 'high' : 'low',
-    actor: req.authUser!.email,
-    details: `Account status updated to ${status} by administrator.`,
-  });
+  const { data: secRow } = await admin
+    .from('security_events')
+    .insert({
+      user_id: targetProfile.id,
+      layer: 'auth',
+      event_type: `ACCOUNT_${status.toUpperCase()}`,
+      status: status === 'approved' ? 'success' : 'warning',
+      severity: status === 'revoked' || status === 'suspended' ? 'high' : 'low',
+      actor: req.authUser!.email,
+      details: `Account status updated to ${status} by administrator.`,
+    })
+    .select('*')
+    .single();
 
-  res.json({ ok: true, userId, status });
+  const safeProfile = sanitizeProfileRecord(updatedProfile as Record<string, unknown>);
+  realtimeBus.emitAdminEvent('user_updated', {
+    action: 'status_changed',
+    profile: safeProfile,
+  });
+  if (updatedRequest) {
+    realtimeBus.emitAdminEvent('access_request', updatedRequest);
+  }
+  if (secRow) {
+    realtimeBus.emitAdminEvent('security_event', secRow as Record<string, unknown>);
+  }
+
+  res.json({ ok: true, userId, status, profile: safeProfile, request: updatedRequest });
 });
 
 apiRouter.post('/admin/ids-alerts/:alertId/resolve', requireAdmin, async (req: AuthenticatedRequest, res) => {
@@ -1129,14 +1794,17 @@ apiRouter.post('/admin/ids-alerts/:alertId/resolve', requireAdmin, async (req: A
     return;
   }
 
-  const { error } = await admin
+  const resolvedAt = new Date().toISOString();
+  const { data: resolvedRow, error } = await admin
     .from('ids_alerts')
     .update({
       resolved: true,
       resolved_by: req.authUser!.id,
-      resolved_at: new Date().toISOString(),
+      resolved_at: resolvedAt,
     })
-    .eq('id', alertId);
+    .eq('id', alertId)
+    .select('*')
+    .single();
 
   if (error) {
     res.status(500).json({ error: error.message });
@@ -1150,7 +1818,11 @@ apiRouter.post('/admin/ids-alerts/:alertId/resolve', requireAdmin, async (req: A
     details: `Resolved IDS alert ${alertId}.`,
   });
 
-  res.json({ ok: true });
+  if (resolvedRow) {
+    realtimeBus.emitAdminEvent('ids_alert_resolved', resolvedRow as Record<string, unknown>);
+  }
+
+  res.json({ ok: true, alert: resolvedRow });
 });
 
 apiRouter.post('/admin/blocked-ips', requireAdmin, async (req: AuthenticatedRequest, res) => {
@@ -1163,15 +1835,19 @@ apiRouter.post('/admin/blocked-ips', requireAdmin, async (req: AuthenticatedRequ
     return;
   }
 
-  const { error } = await admin.from('blocked_ips').upsert(
-    {
-      ip_address: ipAddress,
-      reason,
-      blocked_by: req.authUser!.email,
-      is_active: true,
-    },
-    { onConflict: 'ip_address' }
-  );
+  const { data: blockedRow, error } = await admin
+    .from('blocked_ips')
+    .upsert(
+      {
+        ip_address: ipAddress,
+        reason,
+        blocked_by: req.authUser!.email,
+        is_active: true,
+      },
+      { onConflict: 'ip_address' }
+    )
+    .select('*')
+    .single();
 
   if (error) {
     res.status(500).json({ error: error.message });
@@ -1185,7 +1861,14 @@ apiRouter.post('/admin/blocked-ips', requireAdmin, async (req: AuthenticatedRequ
     details: `Blocked IP ${ipAddress}: ${reason}`,
   });
 
-  res.json({ ok: true });
+  if (blockedRow) {
+    realtimeBus.emitAdminEvent('blocked_ip_updated', {
+      action: 'blocked',
+      record: blockedRow,
+    });
+  }
+
+  res.json({ ok: true, record: blockedRow });
 });
 
 apiRouter.post('/admin/blocked-ips/unblock', requireAdmin, async (req: AuthenticatedRequest, res) => {
@@ -1197,7 +1880,12 @@ apiRouter.post('/admin/blocked-ips/unblock', requireAdmin, async (req: Authentic
     return;
   }
 
-  const { error } = await admin.from('blocked_ips').update({ is_active: false }).eq('ip_address', ipAddress);
+  const { data: unblockedRow, error } = await admin
+    .from('blocked_ips')
+    .update({ is_active: false })
+    .eq('ip_address', ipAddress)
+    .select('*')
+    .maybeSingle();
   if (error) {
     res.status(500).json({ error: error.message });
     return;
@@ -1211,7 +1899,13 @@ apiRouter.post('/admin/blocked-ips/unblock', requireAdmin, async (req: Authentic
     details: `Unblocked IP ${ipAddress}`,
   });
 
-  res.json({ ok: true });
+  realtimeBus.emitAdminEvent('blocked_ip_updated', {
+    action: 'unblocked',
+    ipAddress,
+    record: unblockedRow,
+  });
+
+  res.json({ ok: true, ipAddress });
 });
 
 apiRouter.delete('/admin/blocked-ips/:ipAddress', requireAdmin, async (req: AuthenticatedRequest, res) => {
@@ -1230,7 +1924,12 @@ apiRouter.delete('/admin/blocked-ips/:ipAddress', requireAdmin, async (req: Auth
     return;
   }
 
-  const { error } = await admin.from('blocked_ips').update({ is_active: false }).eq('ip_address', ipAddress);
+  const { data: unblockedRow, error } = await admin
+    .from('blocked_ips')
+    .update({ is_active: false })
+    .eq('ip_address', ipAddress)
+    .select('*')
+    .maybeSingle();
   if (error) {
     res.status(500).json({ error: error.message });
     return;
@@ -1244,7 +1943,13 @@ apiRouter.delete('/admin/blocked-ips/:ipAddress', requireAdmin, async (req: Auth
     details: `Unblocked IP ${ipAddress}`,
   });
 
-  res.json({ ok: true });
+  realtimeBus.emitAdminEvent('blocked_ip_updated', {
+    action: 'unblocked',
+    ipAddress,
+    record: unblockedRow,
+  });
+
+  res.json({ ok: true, ipAddress });
 });
 
 apiRouter.use((_req, res) => {
