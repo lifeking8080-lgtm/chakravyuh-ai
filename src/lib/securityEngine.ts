@@ -13,7 +13,7 @@ const CLIENT_FW_PATTERNS = [
   {
     rule: 'FW_SQL_INJECTION',
     severity: 'critical' as const,
-    regex: /(\b(union\s+all\s+select|union\s+select|drop\s+table|insert\s+into|delete\s+from|information_schema)\b|'\s*(or|and)\s*'?\d+'?\s*=\s*'?\d+'?|--\s*$)/i,
+    regex: /(\b(union\s+all\s+select|union\s+select|drop\s+table|insert\s+into|delete\s+from|information_schema)\b|'\s*(or|and)\s*'?\d+'?\s*=\s*'?\d+'?|\b(or|and)\s+\d+\s*=\s*\d+\b|--\s*$)/i,
   },
   {
     rule: 'FW_XSS_PAYLOAD',
@@ -50,7 +50,17 @@ export async function logSecurityEvent(params: {
   actor: string;
   details: string;
 }) {
-  if (!['VAULT_MASTER_KEY_INITIALIZED', 'VAULT_ITEM_ENCRYPTED', 'VAULT_ITEM_DELETED'].includes(params.eventType)) {
+  if (
+    ![
+      'VAULT_MASTER_KEY_INITIALIZED',
+      'VAULT_ITEM_ENCRYPTED',
+      'VAULT_ITEM_DELETED',
+      'PASSWORD_CHANGED',
+      'APP_LOCK_PIN_UPDATED',
+      'RECOVERY_CODES_GENERATED',
+      'VAULT_BACKUP_EXPORTED',
+    ].includes(params.eventType)
+  ) {
     return;
   }
   await apiRequest('/api/security/client-event', {
@@ -61,6 +71,28 @@ export async function logSecurityEvent(params: {
       details: params.details,
     }),
   });
+}
+
+export function parseDeviceInfo(userAgent: string | null | undefined): {
+  browser: string;
+  os: string;
+  summary: string;
+} {
+  const ua = userAgent || '';
+  let os = 'Unknown OS';
+  if (/Windows NT/.test(ua)) os = 'Windows';
+  else if (/Mac OS X/.test(ua)) os = 'macOS';
+  else if (/iPhone|iPad/.test(ua)) os = 'iOS';
+  else if (/Android/.test(ua)) os = 'Android';
+  else if (/Linux/.test(ua)) os = 'Linux';
+
+  let browser = 'Browser';
+  if (/Edg\//.test(ua)) browser = 'Microsoft Edge';
+  else if (/Chrome\//.test(ua) && !/Edg\//.test(ua)) browser = 'Chrome';
+  else if (/Firefox\//.test(ua)) browser = 'Firefox';
+  else if (/Safari\//.test(ua) && !/Chrome\//.test(ua)) browser = 'Safari';
+
+  return { browser, os, summary: `${browser} on ${os}` };
 }
 
 export function evaluateDeterministicRisk(params: {
@@ -202,7 +234,7 @@ export function generateAssistantReply(
     return (
       `Security Status for @${context.profile.username}: Risk Level is ${context.risk.riskLevel.toUpperCase()} (${context.risk.riskScore}/100, computed by ${context.risk.engineType === 'hybrid_llm_assisted' ? 'Hybrid LLM + Rule Engine' : 'Explainable Rule Engine'}). ` +
       `Primary finding: ${topFactor}. ` +
-      `Vault status: ${context.vaultCount} AES-256-GCM encrypted item(s); App Lock is ${context.profile.app_lock_enabled ? 'ENABLED' : 'DISABLED'}; Passkey MFA: disabled until server-side WebAuthn verification is deployed.`
+      `Vault status: ${context.vaultCount} AES-256-GCM encrypted item(s); App Lock is ${context.profile.app_lock_enabled ? 'ENABLED' : 'DISABLED'}; Enrolled Passkeys: ${context.passkeyCount}.`
     );
   }
 
@@ -248,7 +280,7 @@ export function generateAssistantReply(
     return (
       `Your Data Vault stores ${context.vaultCount} item(s) encrypted client-side with AES-256-GCM using a key derived via PBKDF2-HMAC-SHA256 (310,000 iterations) from your Vault Passphrase. ` +
       `Administrators have zero access to your vault rows (enforced by PostgreSQL RLS) and never receive your passphrase or keys. ` +
-      `App Lock PIN is ${context.profile.app_lock_enabled ? 'active' : 'off'}, and Passkey MFA is disabled pending server-side WebAuthn verification.`
+      `App Lock PIN is ${context.profile.app_lock_enabled ? 'active' : 'off'}, and ${context.passkeyCount} server-verified WebAuthn passkey(s) are enrolled.`
     );
   }
 

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Loader2, Shield } from 'lucide-react';
+import { Loader2, Shield, KeyRound, CheckCircle2, AlertCircle } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { LandingPage } from './components/LandingPage';
 import { UserAuth } from './components/UserAuth';
@@ -16,6 +16,12 @@ export default function App() {
     const saved = localStorage.getItem('chakravyuh_theme');
     return saved === 'light' || saved === 'dark' || saved === 'system' ? saved : 'dark';
   });
+
+  // Password recovery state (when user arrives from Supabase recovery email link)
+  const [recoveryPassword, setRecoveryPassword] = useState('');
+  const [recoveryConfirm, setRecoveryConfirm] = useState('');
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const [recoveryMsg, setRecoveryMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   useEffect(() => {
     localStorage.setItem('chakravyuh_theme', themePreference);
@@ -49,11 +55,17 @@ export default function App() {
           return;
         }
 
-        const { data: prof } = await supabase
-          .from('profiles')
-          .select('*')
-          .eq('id', user.id)
-          .single();
+        const [{ data: prof }, { data: settings }] = await Promise.all([
+          supabase.from('profiles').select('*').eq('id', user.id).single(),
+          supabase.from('user_settings').select('theme').eq('user_id', user.id).maybeSingle(),
+        ]);
+
+        if (settings?.theme && active) {
+          const t = settings.theme as ThemePreference;
+          if (t === 'light' || t === 'dark' || t === 'system') {
+            setThemePreference(t);
+          }
+        }
 
         if (prof && active) {
           const typed = prof as UserProfile;
@@ -72,7 +84,9 @@ export default function App() {
     bootstrapSession();
 
     const { data: listener } = supabase.auth.onAuthStateChange((event) => {
-      if (event === 'SIGNED_OUT') {
+      if (event === 'PASSWORD_RECOVERY') {
+        setView('password-recovery');
+      } else if (event === 'SIGNED_OUT') {
         setProfile(null);
         setView('landing');
       }
@@ -99,6 +113,34 @@ export default function App() {
     setView('landing');
   };
 
+  const handleCompleteRecovery = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRecoveryMsg(null);
+    if (recoveryPassword.length < 12) {
+      setRecoveryMsg({ type: 'err', text: 'Password must be at least 12 characters long.' });
+      return;
+    }
+    if (recoveryPassword !== recoveryConfirm) {
+      setRecoveryMsg({ type: 'err', text: 'Passwords do not match.' });
+      return;
+    }
+    setRecoveryBusy(true);
+    try {
+      const { error } = await supabase.auth.updateUser({ password: recoveryPassword });
+      if (error) {
+        setRecoveryMsg({ type: 'err', text: error.message });
+        return;
+      }
+      setRecoveryPassword('');
+      setRecoveryConfirm('');
+      setRecoveryMsg({ type: 'ok', text: 'Password reset successfully. Redirecting to sign in...' });
+      await supabase.auth.signOut();
+      setTimeout(() => setView('user-auth'), 1200);
+    } finally {
+      setRecoveryBusy(false);
+    }
+  };
+
   if (initializing) {
     return (
       <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center justify-center gap-3">
@@ -108,6 +150,69 @@ export default function App() {
         <div className="flex items-center gap-2 text-sm text-slate-400">
           <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
           Initializing Chakravyuh Security Context...
+        </div>
+      </div>
+    );
+  }
+
+  if (view === 'password-recovery') {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex items-center justify-center p-4">
+        <div className="max-w-md w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-xl">
+          <div className="flex items-center gap-3 mb-4">
+            <div className="p-2.5 rounded-xl bg-cyan-500/10 border border-cyan-500/30">
+              <KeyRound className="w-6 h-6 text-cyan-600 dark:text-cyan-400" />
+            </div>
+            <div>
+              <h1 className="text-lg font-bold">Reset Account Password</h1>
+              <p className="text-xs text-slate-500">Supabase Auth Recovery Session</p>
+            </div>
+          </div>
+
+          {recoveryMsg && (
+            <div
+              className={`mb-4 p-3 rounded-xl border text-xs flex items-center gap-2 ${
+                recoveryMsg.type === 'ok'
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-red-500/10 border-red-500/30 text-red-700 dark:text-red-300'
+              }`}
+            >
+              {recoveryMsg.type === 'ok' ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 shrink-0" />
+              )}
+              <span>{recoveryMsg.text}</span>
+            </div>
+          )}
+
+          <form onSubmit={handleCompleteRecovery} className="space-y-4">
+            <input
+              type="password"
+              required
+              minLength={12}
+              value={recoveryPassword}
+              onChange={(e) => setRecoveryPassword(e.target.value)}
+              placeholder="New password (min. 12 characters)"
+              className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm"
+            />
+            <input
+              type="password"
+              required
+              minLength={12}
+              value={recoveryConfirm}
+              onChange={(e) => setRecoveryConfirm(e.target.value)}
+              placeholder="Confirm new password"
+              className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm"
+            />
+            <button
+              type="submit"
+              disabled={recoveryBusy}
+              className="w-full py-3 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white font-semibold text-sm"
+            >
+              {recoveryBusy ? 'Updating Password...' : 'Save New Password'}
+            </button>
+          </form>
         </div>
       </div>
     );
@@ -133,7 +238,6 @@ export default function App() {
     return (
       <UserAuth
         onBack={() => setView('landing')}
-        onNavigate={setView}
         onAuthenticated={(p) => {
           setProfile(p);
           setView(p.role === 'admin' ? 'admin-dashboard' : 'user-dashboard');
@@ -146,7 +250,6 @@ export default function App() {
     return (
       <AdminAuth
         onBack={() => setView('landing')}
-        onNavigate={setView}
         onAdminAuthenticated={(p) => {
           setProfile(p);
           setView('admin-dashboard');

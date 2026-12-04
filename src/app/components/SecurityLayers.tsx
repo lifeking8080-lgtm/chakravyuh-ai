@@ -11,7 +11,7 @@ import {
   Loader2,
   Info,
 } from 'lucide-react';
-import { apiRequest, supabase } from '@/lib/supabase';
+import { apiRequest } from '@/lib/supabase';
 import { inspectClientInput, logSecurityEvent } from '@/lib/securityEngine';
 import type {
   UserProfile,
@@ -63,7 +63,7 @@ export function SecurityLayers({
         }
       );
 
-      if (res.status === 403 || res.status === 429) {
+      if (res.status === 403 || res.status === 423 || res.status === 429) {
         setProbeResult({
           status: 'blocked',
           message: res.error || 'Blocked by Layer 1 Server Firewall.',
@@ -83,16 +83,6 @@ export function SecurityLayers({
 
       const localCheck = inspectClientInput(probeText);
       if (localCheck.blocked) {
-        await supabase.from('firewall_events').insert({
-          user_id: profile.id,
-          source_ip: 'browser-client',
-          method: 'POST',
-          endpoint: '/client/firewall-probe',
-          rule_triggered: localCheck.rule,
-          action: 'blocked',
-          severity: localCheck.severity,
-          payload_excerpt: probeText.slice(0, 120),
-        });
         await logSecurityEvent({
           userId: profile.id,
           layer: 'firewall',
@@ -104,22 +94,12 @@ export function SecurityLayers({
         });
         setProbeResult({
           status: 'blocked',
-          message: `Blocked by Layer 1 signature filter (${localCheck.rule}) and logged to PostgreSQL.`,
+          message: `Blocked locally by Layer 1 signature filter (${localCheck.rule}). Backend server database logging unavailable in offline mode.`,
         });
       } else {
-        await supabase.from('firewall_events').insert({
-          user_id: profile.id,
-          source_ip: 'browser-client',
-          method: 'POST',
-          endpoint: '/client/firewall-probe',
-          rule_triggered: 'FW_CLEAN_TRAFFIC_VERIFIED',
-          action: 'allowed',
-          severity: 'low',
-          payload_excerpt: `Clean payload (${probeText.length} chars)`,
-        });
         setProbeResult({
           status: 'fallback',
-          message: 'Clean payload verified and recorded in PostgreSQL firewall telemetry.',
+          message: 'Local signature check passed. Connect the backend security gateway to log server firewall telemetry.',
         });
       }
       await onRefreshTelemetry();

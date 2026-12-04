@@ -1,3 +1,5 @@
+import { apiRequest } from './supabase';
+
 export async function isPlatformAuthenticatorAvailable(): Promise<boolean> {
   if (
     typeof window === 'undefined' ||
@@ -13,12 +15,6 @@ export async function isPlatformAuthenticatorAvailable(): Promise<boolean> {
   }
 }
 
-function randomChallenge(len = 32): Uint8Array {
-  const buf = new Uint8Array(len);
-  crypto.getRandomValues(buf);
-  return buf;
-}
-
 function bufferToBase64Url(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
   let str = '';
@@ -26,39 +22,55 @@ function bufferToBase64Url(buf: ArrayBuffer): string {
   return btoa(str).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-function base64UrlToBuffer(b64url: string): ArrayBuffer {
+function base64UrlToUint8Array(b64url: string): Uint8Array<ArrayBuffer> {
   const b64 = b64url.replace(/-/g, '+').replace(/_/g, '/');
   const padded = b64.padEnd(b64.length + ((4 - (b64.length % 4)) % 4), '=');
   const bin = atob(padded);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return bytes.buffer;
+  return bytes;
 }
 
 export function detectDeviceLabel(): string {
   const ua = navigator.userAgent;
-  if (/iPhone|iPad/.test(ua)) return 'Apple iOS / iPadOS Passkey';
-  if (/Mac OS X/.test(ua)) return 'macOS Touch ID / Platform Passkey';
-  if (/Windows/.test(ua)) return 'Windows Hello Platform Authenticator';
+  if (/iPhone|iPad/.test(ua)) return 'Apple Face ID / Touch ID Passkey';
+  if (/Mac OS X/.test(ua)) return 'macOS Touch ID Passkey';
+  if (/Windows/.test(ua)) return 'Windows Hello Biometric Passkey';
   if (/Android/.test(ua)) return 'Android Biometric Passkey';
   if (/Linux/.test(ua)) return 'Linux Platform Authenticator';
-  return 'Browser Platform Authenticator';
+  return 'Browser Platform Passkey';
 }
 
-export async function createDevicePasskey(userId: string, username: string) {
+export async function registerServerVerifiedPasskey(customLabel?: string): Promise<{
+  credentialId: string;
+  deviceLabel: string;
+}> {
   const supported = await isPlatformAuthenticatorAvailable();
   if (!supported) {
-    throw new Error('This device or browser does not expose a platform biometric authenticator.');
+    throw new Error('This device or browser does not expose a platform biometric authenticator (Windows Hello / Face ID / Touch ID).');
   }
+
+  const optionsRes = await apiRequest<{
+    challengeId: string;
+    challenge: string;
+    rp: { name: string; id: string };
+    user: { id: string; name: string; displayName: string };
+  }>('/api/webauthn/register/options', { method: 'POST' });
+
+  if (!optionsRes.ok || !optionsRes.data) {
+    throw new Error(optionsRes.error || 'Unable to start server-side WebAuthn registration.');
+  }
+
+  const { challengeId, challenge, rp, user } = optionsRes.data;
 
   const credential = (await navigator.credentials.create({
     publicKey: {
-      challenge: randomChallenge(),
-      rp: { name: 'Chakravyuh AI Cyber Defense', id: window.location.hostname },
+      challenge: base64UrlToUint8Array(challenge),
+      rp,
       user: {
-        id: new TextEncoder().encode(userId),
-        name: username,
-        displayName: username,
+        id: new TextEncoder().encode(user.id),
+        name: user.name,
+        displayName: user.displayName,
       },
       pubKeyCredParams: [
         { type: 'public-key', alg: -7 },
@@ -75,32 +87,71 @@ export async function createDevicePasskey(userId: string, username: string) {
   })) as PublicKeyCredential | null;
 
   if (!credential) {
-    throw new Error('Passkey registration was cancelled.');
+    throw new Error('Biometric passkey enrollment was cancelled.');
   }
 
   const response = credential.response as AuthenticatorAttestationResponse;
-  const spki = response.getPublicKey?.();
+  const spkiBuffer = response.getPublicKey?.();
+  const authDataBuffer = response.getAuthenticatorData?.();
+
+  if (!spkiBuffer || !authDataBuffer) {
+    throw new Error('Your browser does not support WebAuthn SPKI/authenticatorData export required for server verification.');
+  }
+
+  const deviceLabel = (customLabel || detectDeviceLabel()).trim();
+  const verifyRes = await apiRequest<{ ok: boolean; credentialId: string; deviceLabel: string }>(
+    '/api/webauthn/register/verify',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        challengeId,
+        credentialId: credential.id,
+        clientDataJSON: bufferToBase64Url(response.clientDataJSON),
+        authenticatorData: bufferToBase64Url(authDataBuffer),
+        publicKeySpki: bufferToBase64Url(spkiBuffer),
+        deviceLabel,
+        transports: response.getTransports ? response.getTransports() : ['internal'],
+      }),
+    }
+  );
+
+  if (!verifyRes.ok || !verifyRes.data) {
+    throw new Error(verifyRes.error || 'Server failed to verify WebAuthn credential.');
+  }
 
   return {
-    credentialId: credential.id,
-    publicKeySpki: spki ? bufferToBase64Url(spki) : 'platform-attested',
-    transports: response.getTransports ? response.getTransports() : ['internal'],
-    deviceLabel: detectDeviceLabel(),
+    credentialId: verifyRes.data.credentialId,
+    deviceLabel: verifyRes.data.deviceLabel,
   };
 }
 
-export async function verifyDevicePasskey(credentialIds: string[]): Promise<string> {
-  if (!credentialIds.length) {
-    throw new Error('No enrolled passkeys found for this account.');
+export async function verifyServerPasskeyAssertion(options: { adminOnly?: boolean } = {}): Promise<{
+  verified: boolean;
+  deviceLabel: string;
+}> {
+  const optionsRes = await apiRequest<{
+    challengeId: string;
+    challenge: string;
+    rpId: string;
+    allowCredentials: Array<{ id: string; transports?: string[] }>;
+  }>('/api/webauthn/auth/options', {
+    method: 'POST',
+    body: JSON.stringify({ adminOnly: Boolean(options.adminOnly) }),
+  });
+
+  if (!optionsRes.ok || !optionsRes.data) {
+    throw new Error(optionsRes.error || 'Unable to request server WebAuthn challenge.');
   }
+
+  const { challengeId, challenge, rpId, allowCredentials } = optionsRes.data;
 
   const assertion = (await navigator.credentials.get({
     publicKey: {
-      challenge: randomChallenge(),
-      rpId: window.location.hostname,
-      allowCredentials: credentialIds.map((id) => ({
+      challenge: base64UrlToUint8Array(challenge),
+      rpId,
+      allowCredentials: allowCredentials.map((c) => ({
         type: 'public-key',
-        id: base64UrlToBuffer(id),
+        id: base64UrlToUint8Array(c.id),
       })),
       userVerification: 'required',
       timeout: 60_000,
@@ -111,5 +162,28 @@ export async function verifyDevicePasskey(credentialIds: string[]): Promise<stri
     throw new Error('Biometric verification was cancelled or failed.');
   }
 
-  return assertion.id;
+  const response = assertion.response as AuthenticatorAssertionResponse;
+  const verifyRes = await apiRequest<{ ok: boolean; verified: boolean; deviceLabel: string }>(
+    '/api/webauthn/auth/verify',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        challengeId,
+        credentialId: assertion.id,
+        clientDataJSON: bufferToBase64Url(response.clientDataJSON),
+        authenticatorData: bufferToBase64Url(response.authenticatorData),
+        signature: bufferToBase64Url(response.signature),
+        adminOnly: Boolean(options.adminOnly),
+      }),
+    }
+  );
+
+  if (!verifyRes.ok || !verifyRes.data?.verified) {
+    throw new Error(verifyRes.error || 'Cryptographic biometric verification failed.');
+  }
+
+  return {
+    verified: true,
+    deviceLabel: verifyRes.data.deviceLabel,
+  };
 }

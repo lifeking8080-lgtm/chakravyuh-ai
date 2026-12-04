@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { Bot, Send, Mic, MicOff, Volume2, Sparkles } from 'lucide-react';
+import { Bot, Send, Mic, MicOff, Volume2, VolumeX, Sparkles, Loader2, Trash2 } from 'lucide-react';
+import { apiRequest } from '@/lib/supabase';
 import { generateAssistantReply } from '@/lib/securityEngine';
 import type {
   UserProfile,
@@ -8,10 +9,12 @@ import type {
   IdsAlertRecord,
   FirewallEventRecord,
   UserSessionRecord,
+  UserSettingsRecord,
 } from '@/lib/types';
 
 interface SecurityAssistantProps {
   profile: UserProfile;
+  settings: UserSettingsRecord | null;
   risk: RiskAssessment;
   loginHistory: LoginHistoryRecord[];
   idsAlerts: IdsAlertRecord[];
@@ -26,24 +29,54 @@ interface ChatMessage {
   role: 'assistant' | 'user';
   text: string;
   timestamp: string;
+  engineLabel?: string;
 }
 
 export function SecurityAssistant(props: SecurityAssistantProps) {
+  const voiceSupported =
+    typeof window !== 'undefined' &&
+    Boolean(
+      (window as unknown as { SpeechRecognition?: unknown }).SpeechRecognition ||
+        (window as unknown as { webkitSpeechRecognition?: unknown }).webkitSpeechRecognition
+    );
+  const voiceEnabled = props.settings?.voice_assistant_enabled ?? true;
+  const language = props.settings?.assistant_language || 'en-US';
+
+  const [autoSpeak, setAutoSpeak] = useState<boolean>(Boolean(props.settings?.auto_speak_replies));
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
       id: 'welcome',
       role: 'assistant',
-      text: `Hello @${props.profile.username}. I am your Personal Chakravyuh AI Security Assistant. I analyze your live account telemetry (Risk Score: ${props.risk.riskScore}/100 — ${props.risk.riskLevel.toUpperCase()}) and answer questions about your sessions, IDS alerts, vault encryption, and hardening steps.`,
+      text: `Hello @${props.profile.username}. I am your Personal Chakravyuh AI Security Assistant. Ask me about your real Risk Score (${props.risk.riskScore}/100 — ${props.risk.riskLevel.toUpperCase()}), login activity, IDS alerts, firewall events, or vault encryption.`,
       timestamp: new Date().toLocaleTimeString(),
+      engineLabel: 'Telemetry Grounded',
     },
   ]);
   const [input, setInput] = useState('');
+  const [sending, setSending] = useState(false);
   const [listening, setListening] = useState(false);
+  const [voiceError, setVoiceError] = useState('');
 
-  const sendQuery = (rawQuestion: string) => {
+  const speakText = (text: string) => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = language;
+      window.speechSynthesis.speak(utterance);
+    }
+  };
+
+  const stopSpeaking = () => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+  };
+
+  const sendQuery = async (rawQuestion: string) => {
     const q = rawQuestion.trim();
-    if (!q) return;
+    if (!q || sending) return;
 
+    setVoiceError('');
     const userMsg: ChatMessage = {
       id: `u-${Date.now()}`,
       role: 'user',
@@ -51,68 +84,138 @@ export function SecurityAssistant(props: SecurityAssistantProps) {
       timestamp: new Date().toLocaleTimeString(),
     };
 
-    const replyText = generateAssistantReply(q, {
-      profile: props.profile,
-      risk: props.risk,
-      loginHistory: props.loginHistory,
-      idsAlerts: props.idsAlerts,
-      firewallEvents: props.firewallEvents,
-      sessions: props.sessions,
-      vaultCount: props.vaultCount,
-      passkeyCount: props.passkeyCount,
-    });
-
-    const botMsg: ChatMessage = {
-      id: `b-${Date.now() + 1}`,
-      role: 'assistant',
-      text: replyText,
-      timestamp: new Date().toLocaleTimeString(),
-    };
-
-    setMessages((prev) => [...prev, userMsg, botMsg]);
+    const nextHistory = [...messages, userMsg];
+    setMessages(nextHistory);
     setInput('');
+    setSending(true);
+
+    try {
+      const apiHistory = nextHistory
+        .filter((m) => m.id !== 'welcome')
+        .slice(-6)
+        .map((m) => ({ role: m.role, content: m.text }));
+
+      const res = await apiRequest<{
+        reply: string;
+        engineMode: 'groq_llm' | 'openai_llm' | 'deterministic_rule_engine';
+        modelUsed: string;
+      }>('/api/ai/assistant', {
+        method: 'POST',
+        body: JSON.stringify({
+          question: q,
+          history: apiHistory,
+          language,
+        }),
+      });
+
+      let replyText = '';
+      let engineLabel = 'Deterministic Engine';
+
+      if (res.ok && res.data?.reply) {
+        replyText = res.data.reply;
+        engineLabel =
+          res.data.engineMode === 'groq_llm'
+            ? `Groq AI (${res.data.modelUsed})`
+            : res.data.engineMode === 'openai_llm'
+            ? `OpenAI (${res.data.modelUsed})`
+            : 'Deterministic Rule Engine';
+      } else {
+        replyText = generateAssistantReply(q, {
+          profile: props.profile,
+          risk: props.risk,
+          loginHistory: props.loginHistory,
+          idsAlerts: props.idsAlerts,
+          firewallEvents: props.firewallEvents,
+          sessions: props.sessions,
+          vaultCount: props.vaultCount,
+          passkeyCount: props.passkeyCount,
+        });
+      }
+
+      const botMsg: ChatMessage = {
+        id: `b-${Date.now() + 1}`,
+        role: 'assistant',
+        text: replyText,
+        timestamp: new Date().toLocaleTimeString(),
+        engineLabel,
+      };
+
+      setMessages((prev) => [...prev, botMsg]);
+      if (autoSpeak && voiceEnabled) {
+        speakText(replyText);
+      }
+    } finally {
+      setSending(false);
+    }
   };
 
   const handleVoiceInput = () => {
-    const SpeechRecognitionCtor =
-      (window as unknown as { SpeechRecognition?: new () => { lang: string; onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void; onend: () => void; start: () => void } }).SpeechRecognition ||
-      (window as unknown as { webkitSpeechRecognition?: new () => { lang: string; onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void; onend: () => void; start: () => void } }).webkitSpeechRecognition;
-
-    if (!SpeechRecognitionCtor) {
-      sendQuery('What is my current security status?');
+    setVoiceError('');
+    if (!voiceEnabled) {
+      setVoiceError('Voice Assistant is disabled in Settings -> AI, Alerts & Theme.');
       return;
     }
 
-    const recognition = new SpeechRecognitionCtor();
-    recognition.lang = 'en-US';
-    setListening(true);
-    recognition.onresult = (event) => {
-      const transcript = event.results[0]?.[0]?.transcript || '';
-      if (transcript) sendQuery(transcript);
-    };
-    recognition.onend = () => setListening(false);
-    recognition.start();
-  };
+    const SpeechRecognitionCtor =
+      (
+        window as unknown as {
+          SpeechRecognition?: new () => {
+            lang: string;
+            onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+            onerror: () => void;
+            onend: () => void;
+            start: () => void;
+          };
+        }
+      ).SpeechRecognition ||
+      (
+        window as unknown as {
+          webkitSpeechRecognition?: new () => {
+            lang: string;
+            onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+            onerror: () => void;
+            onend: () => void;
+            start: () => void;
+          };
+        }
+      ).webkitSpeechRecognition;
 
-  const speakText = (text: string) => {
-    if ('speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
-      window.speechSynthesis.speak(utterance);
+    if (!SpeechRecognitionCtor) {
+      setVoiceError('Speech Recognition is not supported by this browser. Type your question below.');
+      return;
+    }
+
+    try {
+      const recognition = new SpeechRecognitionCtor();
+      recognition.lang = language;
+      setListening(true);
+      recognition.onresult = (event) => {
+        const transcript = event.results[0]?.[0]?.transcript || '';
+        if (transcript) void sendQuery(transcript);
+      };
+      recognition.onerror = () => {
+        setListening(false);
+        setVoiceError('Microphone capture failed or permission was denied.');
+      };
+      recognition.onend = () => setListening(false);
+      recognition.start();
+    } catch {
+      setListening(false);
+      setVoiceError('Unable to start browser speech recognition.');
     }
   };
 
   const quickPrompts = [
     'What is my security status?',
     'Summarize my recent logins',
-    'Are there any IDS alerts?',
+    'Are there any open IDS alerts?',
     'How can I harden my account?',
     'Explain my vault encryption',
   ];
 
   return (
-    <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 flex flex-col h-[560px]">
-      <div className="flex items-center justify-between pb-4 border-b border-slate-200 dark:border-slate-800">
+    <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 flex flex-col h-[580px]">
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
         <div className="flex items-center gap-3">
           <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25">
             <Bot className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
@@ -120,15 +223,48 @@ export function SecurityAssistant(props: SecurityAssistantProps) {
           <div>
             <h3 className="font-bold text-base">Personal AI Security Assistant</h3>
             <p className="text-xs text-slate-500">
-              Scoped strictly to @{props.profile.username}&apos;s telemetry &bull; Browser Speech API supported
+              Scoped to @{props.profile.username} &bull; Language: {language} &bull;{' '}
+              {voiceSupported ? 'Voice Ready' : 'Text Mode'}
             </p>
           </div>
         </div>
-        <span className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-medium">
-          <Sparkles className="w-3.5 h-3.5" />
-          Telemetry Grounded
-        </span>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              if (autoSpeak) stopSpeaking();
+              setAutoSpeak((v) => !v);
+            }}
+            title="Toggle automatic voice replies"
+            className={`inline-flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg border ${
+              autoSpeak
+                ? 'bg-cyan-500/10 border-cyan-500/30 text-cyan-700 dark:text-cyan-300'
+                : 'border-slate-200 dark:border-slate-800 text-slate-500'
+            }`}
+          >
+            {autoSpeak ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+            Auto-Speak
+          </button>
+          <button
+            type="button"
+            onClick={() => setMessages((prev) => prev.slice(0, 1))}
+            title="Clear conversation"
+            className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-500 hover:text-red-500"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
+          <span className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-medium">
+            <Sparkles className="w-3.5 h-3.5" />
+            Groq / Telemetry
+          </span>
+        </div>
       </div>
+
+      {voiceError && (
+        <div className="mt-3 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-800 dark:text-amber-200 text-xs">
+          {voiceError}
+        </div>
+      )}
 
       <div className="flex-1 overflow-y-auto py-4 space-y-3 pr-1">
         {messages.map((m) => (
@@ -149,6 +285,7 @@ export function SecurityAssistant(props: SecurityAssistantProps) {
             </div>
             <div className="flex items-center gap-2 mt-1 text-[10px] text-slate-400">
               <span>{m.timestamp}</span>
+              {m.engineLabel && <span>&bull; {m.engineLabel}</span>}
               {m.role === 'assistant' && (
                 <button
                   type="button"
@@ -162,6 +299,12 @@ export function SecurityAssistant(props: SecurityAssistantProps) {
             </div>
           </div>
         ))}
+        {sending && (
+          <div className="mr-auto flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-slate-100 dark:bg-slate-800 text-xs text-slate-500">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-500" />
+            Analyzing your live security telemetry...
+          </div>
+        )}
       </div>
 
       <div className="flex flex-wrap gap-1.5 pb-3">
@@ -169,7 +312,8 @@ export function SecurityAssistant(props: SecurityAssistantProps) {
           <button
             key={qp}
             type="button"
-            onClick={() => sendQuery(qp)}
+            disabled={sending}
+            onClick={() => void sendQuery(qp)}
             className="text-[11px] px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 hover:bg-cyan-500/15 hover:text-cyan-700 dark:hover:text-cyan-300 transition-colors"
           >
             {qp}
@@ -180,18 +324,19 @@ export function SecurityAssistant(props: SecurityAssistantProps) {
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          sendQuery(input);
+          void sendQuery(input);
         }}
         className="flex items-center gap-2 pt-3 border-t border-slate-200 dark:border-slate-800"
       >
         <button
           type="button"
           onClick={handleVoiceInput}
-          title="Voice query"
+          disabled={!voiceEnabled || sending}
+          title={voiceSupported ? 'Speak security query' : 'Voice input unsupported in this browser'}
           className={`p-2.5 rounded-xl border transition-colors ${
             listening
               ? 'bg-red-500/15 border-red-500 text-red-500'
-              : 'border-slate-300 dark:border-slate-700 text-slate-500 hover:text-cyan-500'
+              : 'border-slate-300 dark:border-slate-700 text-slate-500 hover:text-cyan-500 disabled:opacity-40'
           }`}
         >
           {listening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
@@ -205,9 +350,10 @@ export function SecurityAssistant(props: SecurityAssistantProps) {
         />
         <button
           type="submit"
-          className="px-4 py-2.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+          disabled={sending || !input.trim()}
+          className="px-4 py-2.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5"
         >
-          <Send className="w-3.5 h-3.5" />
+          {sending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
           Ask
         </button>
       </form>

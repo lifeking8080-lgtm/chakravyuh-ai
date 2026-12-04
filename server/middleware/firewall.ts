@@ -12,9 +12,55 @@ interface RateBucket {
   windowStart: number;
 }
 
+export interface LockdownState {
+  emergency_lockdown: boolean;
+  lockdown_reason: string | null;
+  activated_by_email: string | null;
+  activated_at: string | null;
+}
+
 const rateBuckets = new Map<string, RateBucket>();
 const memoryBlockedIps = new Set<string>();
 const violationCounts = new Map<string, { count: number; firstSeen: number }>();
+
+let memoryLockdown: LockdownState = {
+  emergency_lockdown: false,
+  lockdown_reason: null,
+  activated_by_email: null,
+  activated_at: null,
+};
+let lastLockdownSync = 0;
+
+export async function getSystemLockdownState(): Promise<LockdownState> {
+  const now = Date.now();
+  const admin = getSupabaseAdmin();
+  if (admin && now - lastLockdownSync > 5000) {
+    try {
+      const { data } = await admin
+        .from('system_security_state')
+        .select('emergency_lockdown, lockdown_reason, activated_by_email, activated_at')
+        .eq('id', 1)
+        .maybeSingle();
+      if (data) {
+        memoryLockdown = {
+          emergency_lockdown: Boolean(data.emergency_lockdown),
+          lockdown_reason: data.lockdown_reason ?? null,
+          activated_by_email: data.activated_by_email ?? null,
+          activated_at: data.activated_at ?? null,
+        };
+      }
+      lastLockdownSync = now;
+    } catch {
+      // Migration 005 might not be applied yet; keep in-memory state
+    }
+  }
+  return memoryLockdown;
+}
+
+export function setMemoryLockdownState(state: LockdownState) {
+  memoryLockdown = state;
+  lastLockdownSync = Date.now();
+}
 
 const ATTACK_SIGNATURES: Array<{
   rule: string;
@@ -24,7 +70,7 @@ const ATTACK_SIGNATURES: Array<{
   {
     rule: 'FW_SQL_INJECTION',
     severity: 'critical',
-    regex: /(\b(union\s+all\s+select|union\s+select|drop\s+table|insert\s+into|delete\s+from|update\s+\w+\s+set|exec(\s|\+)+(s|x)p\w+|information_schema)\b|'\s*(or|and)\s*'?\d+'?\s*=\s*'?\d+'?|--\s*$)/i,
+    regex: /(\b(union\s+all\s+select|union\s+select|drop\s+table|insert\s+into|delete\s+from|update\s+\w+\s+set|exec(\s|\+)+(s|x)p\w+|information_schema)\b|'\s*(or|and)\s*'?\d+'?\s*=\s*'?\d+'?|\b(or|and)\s+\d+\s*=\s*\d+\b|--\s*$)/i,
   },
   {
     rule: 'FW_XSS_PAYLOAD',
@@ -49,8 +95,6 @@ const ATTACK_SIGNATURES: Array<{
 ];
 
 export function extractClientIp(req: Request): string {
-  // Express resolves req.ip using the configured trusted-proxy hop count.
-  // Never trust the left-most raw X-Forwarded-For value supplied by a caller.
   return (req.ip || req.socket?.remoteAddress || 'unknown')
     .replace(/^::ffff:/, '')
     .slice(0, 64);
@@ -128,6 +172,31 @@ export async function firewallMiddleware(req: Request, res: Response, next: Next
   const userAgent = req.headers['user-agent'] || 'unknown';
   const admin = getSupabaseAdmin();
 
+  const lockdown = await getSystemLockdownState();
+  if (lockdown.emergency_lockdown) {
+    const isAdminBypassPath =
+      /^\/api\/(health|auth\/admin-login|webauthn\/auth\/|admin\/)/.test(endpoint);
+    if (!isAdminBypassPath) {
+      await recordFirewallEvent({
+        sourceIp,
+        method,
+        endpoint,
+        ruleTriggered: 'FW_EMERGENCY_LOCKDOWN',
+        action: 'blocked',
+        severity: 'critical',
+        payloadExcerpt: lockdown.lockdown_reason || 'Emergency Security Lockdown Active',
+        userAgent,
+      });
+      res.status(423).json({
+        error: lockdown.lockdown_reason
+          ? `Emergency Security Lockdown Active: ${lockdown.lockdown_reason}`
+          : 'System is under Emergency Security Lockdown by administrator.',
+        rule: 'FW_EMERGENCY_LOCKDOWN',
+      });
+      return;
+    }
+  }
+
   if (memoryBlockedIps.has(sourceIp)) {
     await recordFirewallEvent({
       sourceIp,
@@ -178,8 +247,8 @@ export async function firewallMiddleware(req: Request, res: Response, next: Next
   }
 
   const now = Date.now();
-  const isSensitiveEndpoint = /\/(auth|login|probe)(\/|\?|$)/i.test(endpoint);
-  const maxRequests = isSensitiveEndpoint ? 20 : 90;
+  const isSensitiveEndpoint = /\/(auth|login|probe|webauthn)(\/|\?|$)/i.test(endpoint);
+  const maxRequests = isSensitiveEndpoint ? 25 : 100;
   const windowMs = 60_000;
   const bucketKey = `${sourceIp}:${isSensitiveEndpoint ? 'sensitive' : 'general'}`;
   const bucket = rateBuckets.get(bucketKey);
@@ -217,6 +286,11 @@ export async function firewallMiddleware(req: Request, res: Response, next: Next
     delete clone.iv;
     delete clone.salt;
     delete clone.public_key_spki;
+    delete clone.publicKeySpki;
+    delete clone.clientDataJSON;
+    delete clone.authenticatorData;
+    delete clone.signature;
+    delete clone.password;
     return JSON.stringify(clone);
   })();
 
@@ -244,12 +318,15 @@ export async function firewallMiddleware(req: Request, res: Response, next: Next
         memoryBlockedIps.add(sourceIp);
         if (admin) {
           try {
-            await admin.from('blocked_ips').upsert({
-              ip_address: sourceIp,
-              reason: `Auto-blocked after ${v.count} malicious firewall rule violations (${attackMatch.rule})`,
-              blocked_by: 'firewall_auto',
-              is_active: true,
-            }, { onConflict: 'ip_address' });
+            await admin.from('blocked_ips').upsert(
+              {
+                ip_address: sourceIp,
+                reason: `Auto-blocked after ${v.count} malicious firewall rule violations (${attackMatch.rule})`,
+                blocked_by: 'firewall_auto',
+                is_active: true,
+              },
+              { onConflict: 'ip_address' }
+            );
 
             await admin.from('ids_alerts').insert({
               alert_type: 'IDS_REPEAT_FIREWALL_INTRUSION',

@@ -31,7 +31,6 @@
     "src",
     "server",
     "api",
-    "vite.config.ts",
-    "vite.figma.config.ts"
+    "vite.config.ts"
   ]
 }

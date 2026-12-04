@@ -11,29 +11,30 @@ This guide covers a safe first deployment. Do not deploy to production until the
    - `supabase/migrations/002_rls_policies.sql`
    - `supabase/migrations/003_functions_and_triggers.sql`
    - `supabase/migrations/004_security_hardening.sql`
+   - `supabase/migrations/005_production_upgrades.sql`
 4. Register your own user from the app and verify the email.
 5. In **Authentication → Users**, copy that user's UUID.
 6. Use the first-admin SQL from `README.md` to grant admin to that exact account only.
 
-Migration 004 disables the unfinished browser-only passkey implementation. Do not turn it back on manually.
+Migration 005 enables server-verified single-use WebAuthn challenges, emergency lockdown state persistence, trusted device tracking, and expanded user preferences.
 
 ## B. Configure environment variables
 
 Copy `.env.example` to `.env` for local development. Set:
 - `VITE_SUPABASE_URL`
 - `VITE_SUPABASE_ANON_KEY`
-- `VITE_API_BASE_URL`
+- `VITE_API_BASE_URL` (leave empty for unified Express + Vite on the same origin; set to backend `https://...onrender.com` URL for split Render frontend)
 - `SUPABASE_URL`
 - `SUPABASE_SERVICE_ROLE_KEY`
 - `CORS_ORIGIN`
 
-Keep `SUPABASE_SERVICE_ROLE_KEY` only in the backend's private environment settings. Never add it to a `VITE_` variable or commit it.
+Keep `SUPABASE_SERVICE_ROLE_KEY` only in the backend's private environment settings. Never add it to a `VITE_` variable or commit `.env` to GitHub.
 
 Optional AI enrichment:
-- `OPENAI_API_KEY` and optionally `OPENAI_MODEL`
-- `GROQ_API_KEY` and optionally `GROQ_MODEL`
+- `GROQ_API_KEY` and optionally `GROQ_MODEL` (defaults to `llama-3.3-70b-versatile`)
+- `OPENAI_API_KEY` and optionally `OPENAI_MODEL` (defaults to `gpt-4o-mini`)
 
-Without an AI key, the deterministic risk engine and built-in assistant guidance remain available. AI provider quotas, latency, and pricing depend on the provider and account.
+Without an AI key, the deterministic rule engine and built-in telemetry-grounded assistant guidance remain available.
 
 ## C. Local validation
 
@@ -42,42 +43,37 @@ Run:
 npm install
 npm run typecheck
 npm run build
-npm run dev:server
-```
-In another terminal:
-```bash
 npm run dev
 ```
-Check sign-up, email verification, admin approval, normal-user access, password change, App Lock, refresh-to-lock, vault encryption/decryption, security dashboard, and API health.
+This starts the unified Express Security Gateway + Vite app on `http://localhost:3000`.
+Check sign-up, email verification, admin approval, normal-user access, password change, App Lock, 30-second auto-lock, vault encryption/decryption, WebAuthn passkeys, security dashboard, and `/api/health`.
 
 ## D. Render
 
-The repository contains `render.yaml`. Create the services from the Blueprint or configure them manually. This deployment uses npm consistently (the pnpm lock/workspace files are intentionally omitted to avoid Render selecting pnpm with an out-of-date lockfile):
-- Backend service: private variables `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `CORS_ORIGIN`; optional AI keys. Let Render provide `PORT`.
-- Frontend static service: `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `VITE_API_BASE_URL` (the deployed backend URL).
+The repository contains `render.yaml` with two services (`chakravyuh-ai-api` Node backend + `chakravyuh-ai-frontend` static site):
+- Backend service (`npm install --include=dev` / `npm start`): private variables `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `CORS_ORIGIN`; optional `GROQ_API_KEY` / `OPENAI_API_KEY`. Let Render inject `PORT`.
+- Frontend static service (`npm install --include=dev && npm run build`, publish `./dist`): `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `VITE_API_BASE_URL` (the deployed backend URL).
 
 Configure the URL variables in this order:
 1. Deploy the backend and frontend services.
 2. Copy the backend service's `https://...onrender.com` URL.
-3. Set the frontend's `VITE_API_BASE_URL` to that backend URL (no trailing slash), then trigger a new frontend deploy.
+3. Set the frontend's `VITE_API_BASE_URL` to that backend URL (no trailing slash), then trigger a new frontend deploy so Vite embeds the updated env var.
 4. Copy the frontend service's `https://...onrender.com` URL.
 5. Set the backend's `CORS_ORIGIN` to that exact frontend origin (no trailing slash), then trigger a new backend deploy.
 
 After deploy:
 1. Open `https://YOUR-BACKEND/api/health`.
 2. Confirm `ok` and `supabaseConfigured` are `true`.
-3. Confirm CORS origin matches the exact frontend origin.
+3. Confirm `CORS_ORIGIN` matches the exact frontend origin.
 4. Test with two separate user accounts. Verify each user can only read their own vault and account data.
-5. Confirm a normal user receives 403 from admin endpoints.
+5. Confirm a normal user receives `403` from admin endpoints.
 
 ## E. Vercel
 
-Set frontend variables in the Vercel project and private backend variables in the server/runtime environment. The supplied `vercel.json` routes API requests; verify `/api/health` and authenticated API requests after deployment. If the chosen Vercel runtime does not support the Express adapter as configured, deploy the API separately on Render and point `VITE_API_BASE_URL` to it.
+Set frontend variables in the Vercel project and private backend variables in the server/runtime environment. The supplied `vercel.json` routes `/api/*` requests to `api/index.ts`; verify `/api/health` and authenticated API requests after deployment.
 
-## Important limitations before production
+## Operational notes
 
-- This release has not passed a full dependency install, `tsc --noEmit`, Vite production build, browser E2E, or live Supabase/RLS testing in the build environment.
-- The in-memory firewall rate limiter is not distributed. Use a single backend instance until a shared atomic limiter is implemented.
-- Passkey/WebAuthn is intentionally disabled pending server-side challenge and signature verification.
-- The AI assistant is a limited security assistant, not a general-purpose ChatGPT replacement or a device-wide scanner.
-- Session metadata revocation is not proof that every Supabase Auth refresh token has been revoked.
+- The in-memory firewall rate limiter and lockout counters reset on server restart and are not shared across multiple horizontal backend instances; configure a single backend instance or add Redis before horizontally scaling.
+- The AI assistant answers strictly from live Chakravyuh account/system telemetry and respects browser sandbox boundaries (cannot scan OS processes, Wi-Fi radios, or Bluetooth).
+- Client-side vault passphrases are never transmitted to the backend; losing your passphrase means encrypted vault items cannot be recovered.

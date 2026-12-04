@@ -15,11 +15,9 @@ For a step-by-step hosting checklist, see [`DEPLOYMENT_GUIDE.md`](./DEPLOYMENT_G
 2. Install dependencies: `npm install`
 3. Copy `.env.example` to `.env` and fill in the required values.
 4. Apply all SQL migrations in the order shown below.
-5. Start the API: `npm run dev:server`
-6. In another terminal, start the frontend: `npm run dev`
+5. Start the unified Express Security Gateway + Vite app: `npm run dev`
 
-Frontend development server: `http://localhost:5173`  
-Backend API: `http://localhost:8787`
+Application & API server: `http://localhost:3000` (API routes mounted under `/api/*`)
 
 ## 3. Supabase database setup
 
@@ -29,8 +27,9 @@ Run these files in Supabase Dashboard → SQL Editor, in this exact order:
 2. `supabase/migrations/002_rls_policies.sql`
 3. `supabase/migrations/003_functions_and_triggers.sql`
 4. `supabase/migrations/004_security_hardening.sql`
+5. `supabase/migrations/005_production_upgrades.sql`
 
-Migration 004 is essential. It fixes the profile privilege-escalation guard, revokes public login lookup/failed-login RPCs, restricts blocked IP visibility, disables unverified WebAuthn MFA, and makes trusted telemetry backend-owned.
+Migrations 004 and 005 harden profile privilege escalation checks, restrict blocked IP visibility to admins, enforce backend-owned security telemetry, enable server-verified single-use WebAuthn challenges, and add persistent emergency lockdown state.
 
 ## 4. First administrator setup
 
@@ -99,12 +98,12 @@ The supplied `vercel.json` configures the Vite frontend and an Express API rewri
 - Username-to-email lookup and browser-callable failed-login RPCs are revoked. Sign-in uses the registered email address.
 - The blocked IP list is accessible only to approved administrators.
 - Login/firewall/IDS/security telemetry writes are backend-owned. A small set of vault UI events are labelled client-reported and are not independently verified.
-- The previous browser-only WebAuthn implementation did not verify challenges or signatures on the server. Passkey enrollment/MFA is disabled; migration 004 clears unverified credentials. Do not advertise passkeys as active MFA until a complete server-side WebAuthn verifier is implemented.
+- Server-verified WebAuthn / Passkey authentication uses single-use challenges (`webauthn_challenges`) and Node.js `crypto.verify` ECDSA/RSA signature verification (`server/services/webauthnService.ts`). Admin biometric passkeys are strictly restricted to approved `role = 'admin'` accounts.
 - Vault content is encrypted in the browser with PBKDF2-HMAC-SHA256 (310,000 iterations) and AES-256-GCM. The vault passphrase is not sent to the backend. Losing it means the encrypted data cannot be recovered.
-- Firewall rate limiting and temporary violation tracking are in-memory. They reset on restart and are not shared across multiple instances. Use a shared atomic limiter (for example Redis) before horizontally scaling.
-- Failed password attempts against Supabase Auth are not recorded as authoritative IDS events. A trusted server-side sign-in flow is required for reliable failed-login telemetry.
-- The AI risk engine is deterministic/rule-based unless a backend AI provider is configured. A browser app cannot scan nearby Wi-Fi, Bluetooth traffic, or operating-system processes.
-- Real build, live Supabase/RLS, and multi-account isolation tests require installed dependencies and credentials for your own Supabase project.
+- Firewall rate limiting and temporary lockout counters are in-memory. They reset on restart and are not shared across multiple instances. Use a single instance or a shared Redis store before horizontally scaling.
+- Failed login detection and IDS escalation are handled server-side through `/api/auth/login` and `/api/auth/admin-login`.
+- The AI risk engine uses Groq/OpenAI when configured (`GROQ_API_KEY` or `OPENAI_API_KEY`), with a deterministic explainable rule engine fallback. Browser sandboxing prevents scanning OS processes, Wi-Fi radios, or Bluetooth.
+- Live Supabase/RLS and multi-account isolation checks require credentials for your own Supabase project.
 
 ## 9. Verification before production
 

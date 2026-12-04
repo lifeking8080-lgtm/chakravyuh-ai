@@ -1,4 +1,4 @@
-export type AppView = 'landing' | 'user-auth' | 'admin-auth' | 'user-dashboard' | 'admin-dashboard';
+export type AppView = 'landing' | 'user-auth' | 'admin-auth' | 'user-dashboard' | 'admin-dashboard' | 'password-recovery';
 export type UserStatus = 'pending' | 'approved' | 'rejected' | 'revoked' | 'suspended';
 export type UserRole = 'user' | 'admin';
 export type ThemePreference = 'light' | 'dark' | 'system';
@@ -8,6 +8,7 @@ export interface UserProfile {
   id: string;
   username: string;
   email: string;
+  display_name?: string | null;
   role: UserRole;
   status: UserStatus;
   webauthn_enabled: boolean;
@@ -19,9 +20,24 @@ export interface UserProfile {
   vault_kdf_iterations: number;
   vault_verifier_ciphertext: string | null;
   vault_verifier_iv: string | null;
+  recovery_code_hash?: string | null;
+  recovery_code_salt?: string | null;
   created_at: string;
   approved_at: string | null;
   revoked_at: string | null;
+}
+
+export interface UserSettingsRecord {
+  user_id: string;
+  theme: ThemePreference;
+  security_notifications: boolean;
+  voice_assistant_enabled: boolean;
+  assistant_language?: string;
+  auto_speak_replies?: boolean;
+  alert_on_new_device?: boolean;
+  alert_on_failed_login?: boolean;
+  emergency_recovery_email?: string | null;
+  updated_at?: string;
 }
 
 export interface AccessRequestRecord {
@@ -87,8 +103,10 @@ export interface UserSessionRecord {
   user_id: string;
   session_fingerprint: string;
   device_info: string | null;
+  device_name?: string | null;
   ip_address: string | null;
   is_active: boolean;
+  is_trusted?: boolean;
   last_active_at: string;
   revoked_at: string | null;
   created_at: string;
@@ -172,4 +190,23 @@ export interface AdminAuditLogRecord {
   target_username: string | null;
   details: string;
   created_at: string;
+}
+
+export interface SystemSecurityState {
+  emergency_lockdown: boolean;
+  lockdown_reason: string | null;
+  activated_by_email: string | null;
+  activated_at: string | null;
+}
+
+export interface HealthStatus {
+  ok: boolean;
+  service: string;
+  timestamp: string;
+  supabaseConfigured: boolean;
+  aiEngineMode: 'deterministic_rule_engine' | 'hybrid_llm_assisted';
+  groqConfigured?: boolean;
+  emergencyLockdown?: boolean;
+  uptimeSeconds?: number;
+  latencyMs?: number;
 }

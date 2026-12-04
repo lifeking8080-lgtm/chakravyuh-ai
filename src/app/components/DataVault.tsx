@@ -37,6 +37,23 @@ interface DataVaultProps {
 
 const MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024;
 
+const SAFE_IMAGE_DATA_URL_RE =
+  /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+const SAFE_DOCUMENT_DATA_URL_RE =
+  /^data:(application\/(pdf|msword|vnd\.openxmlformats-officedocument\.wordprocessingml\.document|json|octet-stream)|text\/(plain|csv));base64,[A-Za-z0-9+/=]+$/i;
+
+function getSafeVaultDataUrl(raw: string, itemType: VaultItemType): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (itemType === 'image') {
+    return SAFE_IMAGE_DATA_URL_RE.test(trimmed) ? trimmed : null;
+  }
+  if (itemType === 'document') {
+    return SAFE_DOCUMENT_DATA_URL_RE.test(trimmed) ? trimmed : null;
+  }
+  return null;
+}
+
 export function DataVault({
   profile,
   items,
@@ -332,24 +349,31 @@ export function DataVault({
   };
 
   const handleDeleteItem = async (item: VaultItemRecord) => {
-    const { error } = await supabase.from('vault_items').delete().eq('id', item.id);
-    if (!error) {
-      setDecryptedMap((prev) => {
-        const next = { ...prev };
-        delete next[item.id];
-        return next;
-      });
-      await logSecurityEvent({
-        userId: profile.id,
-        layer: 'vault',
-        eventType: 'VAULT_ITEM_DELETED',
-        status: 'warning',
-        severity: 'low',
-        actor: profile.username,
-        details: `Deleted encrypted vault item "${item.label}".`,
-      });
-      await onRefreshVault();
+    setVaultMessage(null);
+    const { error } = await supabase
+      .from('vault_items')
+      .delete()
+      .eq('id', item.id)
+      .eq('user_id', profile.id);
+    if (error) {
+      setVaultMessage({ type: 'err', text: error.message });
+      return;
     }
+    setDecryptedMap((prev) => {
+      const next = { ...prev };
+      delete next[item.id];
+      return next;
+    });
+    await logSecurityEvent({
+      userId: profile.id,
+      layer: 'vault',
+      eventType: 'VAULT_ITEM_DELETED',
+      status: 'warning',
+      severity: 'low',
+      actor: profile.username,
+      details: `Deleted encrypted vault item "${item.label}".`,
+    });
+    await onRefreshVault();
   };
 
   if (!vaultKey) {
@@ -628,30 +652,48 @@ export function DataVault({
                             {decrypted.plaintext}
                           </pre>
                         ) : item.item_type === 'image' ? (
-                          <div className="space-y-2">
-                            <img
-                              src={decrypted.plaintext}
-                              alt={item.label}
-                              className="max-h-64 rounded-lg border border-slate-200 dark:border-slate-800"
-                            />
-                            <a
-                              href={decrypted.plaintext}
-                              download={decrypted.fileName || `${item.label}.png`}
-                              className="inline-flex items-center gap-1.5 text-xs text-cyan-600 dark:text-cyan-400 hover:underline"
-                            >
-                              <Download className="w-3.5 h-3.5" />
-                              Download Decrypted Image
-                            </a>
-                          </div>
+                          (() => {
+                            const safeImageUrl = getSafeVaultDataUrl(decrypted.plaintext, 'image');
+                            return safeImageUrl ? (
+                              <div className="space-y-2">
+                                <img
+                                  src={safeImageUrl}
+                                  alt={item.label}
+                                  className="max-h-64 rounded-lg border border-slate-200 dark:border-slate-800"
+                                />
+                                <a
+                                  href={safeImageUrl}
+                                  download={decrypted.fileName || `${item.label}.png`}
+                                  className="inline-flex items-center gap-1.5 text-xs text-cyan-600 dark:text-cyan-400 hover:underline"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  Download Decrypted Image
+                                </a>
+                              </div>
+                            ) : (
+                              <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-xs text-red-700 dark:text-red-300">
+                                Blocked unsafe or unsupported image data URI format for security protection.
+                              </div>
+                            );
+                          })()
                         ) : (
-                          <a
-                            href={decrypted.plaintext}
-                            download={decrypted.fileName || item.label}
-                            className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-emerald-600 text-white text-xs font-semibold"
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                            Download Decrypted File ({decrypted.fileName || item.label})
-                          </a>
+                          (() => {
+                            const safeDocUrl = getSafeVaultDataUrl(decrypted.plaintext, 'document');
+                            return safeDocUrl ? (
+                              <a
+                                href={safeDocUrl}
+                                download={decrypted.fileName || item.label}
+                                className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-emerald-600 text-white text-xs font-semibold"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                Download Decrypted File ({decrypted.fileName || item.label})
+                              </a>
+                            ) : (
+                              <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-xs text-red-700 dark:text-red-300">
+                                Blocked unsafe or unsupported document data URI format for security protection.
+                              </div>
+                            );
+                          })()
                         )}
                       </div>
                     )}

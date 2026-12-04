@@ -11,24 +11,25 @@ import {
   AlertCircle,
   Clock,
   Loader2,
+  KeyRound,
 } from 'lucide-react';
-import { supabase, isSupabaseConfigured, apiRequest } from '@/lib/supabase';
+import { supabase, isSupabaseConfigured, supabaseConfigError, apiRequest } from '@/lib/supabase';
 import { inspectClientInput } from '@/lib/securityEngine';
-import type { AppView, UserProfile } from '@/lib/types';
+import type { UserProfile } from '@/lib/types';
 
 interface UserAuthProps {
   onBack: () => void;
   onAuthenticated: (profile: UserProfile) => void;
-  onNavigate: (view: AppView) => void;
 }
 
-export function UserAuth({ onBack, onAuthenticated, onNavigate }: UserAuthProps) {
-  const [mode, setMode] = useState<'login' | 'register'>('login');
+export function UserAuth({ onBack, onAuthenticated }: UserAuthProps) {
+  const [mode, setMode] = useState<'login' | 'register' | 'recovery'>('login');
   const [identifier, setIdentifier] = useState('');
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [recoveryEmail, setRecoveryEmail] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState<{
@@ -37,13 +38,32 @@ export function UserAuth({ onBack, onAuthenticated, onNavigate }: UserAuthProps)
     message: string;
   } | null>(null);
 
-  const finalizeSessionAndEnter = async (profile: UserProfile, authMethod: string) => {
-    await apiRequest('/api/security/evaluate-login', {
-      method: 'POST',
-      body: JSON.stringify({ authMethod }),
-    });
-
-    onAuthenticated(profile);
+  const handleStatusNotice = (typedProfile: UserProfile): boolean => {
+    if (typedProfile.status === 'pending') {
+      setNotice({
+        type: 'pending',
+        title: 'Account Pending Administrator Approval',
+        message: `Your account @${typedProfile.username} is registered and awaiting approval in the Governance Portal.`,
+      });
+      return true;
+    }
+    if (typedProfile.status === 'rejected') {
+      setNotice({
+        type: 'rejected',
+        title: 'Access Request Rejected',
+        message: `Your access request for @${typedProfile.username} was declined by an administrator.`,
+      });
+      return true;
+    }
+    if (typedProfile.status === 'revoked' || typedProfile.status === 'suspended') {
+      setNotice({
+        type: 'revoked',
+        title: `Account ${typedProfile.status.toUpperCase()}`,
+        message: `Access for @${typedProfile.username} has been ${typedProfile.status} by an administrator.`,
+      });
+      return true;
+    }
+    return false;
   };
 
   const handleRegister = async (e: React.FormEvent) => {
@@ -52,7 +72,10 @@ export function UserAuth({ onBack, onAuthenticated, onNavigate }: UserAuthProps)
     setNotice(null);
 
     if (!isSupabaseConfigured) {
-      setError('Supabase environment variables are missing. Configure VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.');
+      setError(
+        supabaseConfigError ||
+          'Supabase environment variables are missing. Configure VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.'
+      );
       return;
     }
 
@@ -86,6 +109,7 @@ export function UserAuth({ onBack, onAuthenticated, onNavigate }: UserAuthProps)
         email: cleanEmail,
         password,
         options: {
+          emailRedirectTo: window.location.origin,
           data: {
             username: cleanUsername,
             user_agent: navigator.userAgent.slice(0, 180),
@@ -104,8 +128,8 @@ export function UserAuth({ onBack, onAuthenticated, onNavigate }: UserAuthProps)
 
       setNotice({
         type: 'pending',
-        title: 'Registration Submitted — Awaiting Administrator Approval',
-        message: `Account @${cleanUsername} (${cleanEmail}) has been recorded in PostgreSQL with status PENDING. An administrator must approve your request before you can sign in.`,
+        title: 'Registration Submitted — Awaiting Approval',
+        message: `Account @${cleanUsername} (${cleanEmail}) has been created with status PENDING. Verify your email (if required) and wait for administrator approval before signing in.`,
       });
       setMode('login');
       setIdentifier(cleanEmail);
@@ -122,7 +146,10 @@ export function UserAuth({ onBack, onAuthenticated, onNavigate }: UserAuthProps)
     setNotice(null);
 
     if (!isSupabaseConfigured) {
-      setError('Supabase environment variables are missing. Configure VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.');
+      setError(
+        supabaseConfigError ||
+          'Supabase environment variables are missing. Configure VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.'
+      );
       return;
     }
 
@@ -134,18 +161,63 @@ export function UserAuth({ onBack, onAuthenticated, onNavigate }: UserAuthProps)
     }
 
     if (!rawId || !password) {
-      setError('Enter your email or username and password.');
+      setError('Enter your registered email address and password.');
       return;
     }
 
+    if (!rawId.includes('@')) {
+      setError('Sign in with your registered email address.');
+      return;
+    }
+
+    const resolvedEmail = rawId.toLowerCase();
     setLoading(true);
     try {
-      if (!rawId.includes('@')) {
-        setError('Sign in with your registered email address. Username-to-email lookup is disabled to protect account privacy.');
+      // Primary path: Server-side auth proxy for authoritative failed-login detection, lockout, and IDS telemetry
+      const proxyRes = await apiRequest<{
+        ok?: boolean;
+        profile?: UserProfile;
+        status?: string;
+        session?: { access_token: string; refresh_token: string };
+      }>('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ email: resolvedEmail, password }),
+      });
+
+      if (proxyRes.ok && proxyRes.data?.profile && proxyRes.data.session) {
+        const { error: setSessErr } = await supabase.auth.setSession({
+          access_token: proxyRes.data.session.access_token,
+          refresh_token: proxyRes.data.session.refresh_token,
+        });
+        if (setSessErr) {
+          setError(setSessErr.message);
+          return;
+        }
+        onAuthenticated(proxyRes.data.profile);
         return;
       }
 
-      const resolvedEmail = rawId.toLowerCase();
+      // Handle server-detected status blocks, lockouts, or invalid credentials
+      if (proxyRes.status === 401 || proxyRes.status === 429 || proxyRes.status === 423) {
+        setError(proxyRes.error || 'Authentication blocked.');
+        return;
+      }
+
+      if (proxyRes.status === 403) {
+        if (proxyRes.data?.profile) {
+          handleStatusNotice(proxyRes.data.profile);
+        } else {
+          setError(proxyRes.error || 'Access denied by Chakravyuh AI Security Gateway.');
+        }
+        return;
+      }
+
+      if (!proxyRes.ok && proxyRes.status !== 0 && proxyRes.status !== 503) {
+        setError(proxyRes.error || 'Authentication failed.');
+        return;
+      }
+
+      // Fallback when backend service role isn't configured (status 503 / 0)
       const { data: signInData, error: signInErr } = await supabase.auth.signInWithPassword({
         email: resolvedEmail,
         password,
@@ -169,38 +241,54 @@ export function UserAuth({ onBack, onAuthenticated, onNavigate }: UserAuthProps)
       }
 
       const typedProfile = profile as UserProfile;
-
-      if (typedProfile.status === 'pending') {
+      if (handleStatusNotice(typedProfile)) {
         await supabase.auth.signOut();
-        setNotice({
-          type: 'pending',
-          title: 'Account Pending Administrator Approval',
-          message: `Your account @${typedProfile.username} is registered and awaiting approval in the Administrator Governance Portal.`,
-        });
         return;
       }
 
-      if (typedProfile.status === 'rejected') {
-        await supabase.auth.signOut();
-        setNotice({
-          type: 'rejected',
-          title: 'Access Request Rejected',
-          message: `Your access request for @${typedProfile.username} was declined by an administrator.`,
-        });
+      await apiRequest('/api/security/evaluate-login', {
+        method: 'POST',
+        body: JSON.stringify({ authMethod: 'password' }),
+      });
+
+      onAuthenticated(typedProfile);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handlePasswordRecovery = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setNotice(null);
+
+    if (!isSupabaseConfigured) {
+      setError(supabaseConfigError || 'Supabase environment variables are missing.');
+      return;
+    }
+
+    const cleanEmail = recoveryEmail.trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setError('Enter a valid email address.');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const { error: resetErr } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+        redirectTo: window.location.origin,
+      });
+
+      if (resetErr) {
+        setError(resetErr.message);
         return;
       }
 
-      if (typedProfile.status === 'revoked' || typedProfile.status === 'suspended') {
-        await supabase.auth.signOut();
-        setNotice({
-          type: 'revoked',
-          title: `Account ${typedProfile.status.toUpperCase()}`,
-          message: `Access for @${typedProfile.username} has been ${typedProfile.status} by an administrator.`,
-        });
-        return;
-      }
-
-      await finalizeSessionAndEnter(typedProfile, 'password');
+      setNotice({
+        type: 'info',
+        title: 'Password Recovery Email Sent',
+        message: `If an account exists for ${cleanEmail}, a secure Supabase recovery link has been dispatched. Open the link in this browser to set a new password.`,
+      });
     } finally {
       setLoading(false);
     }
@@ -226,7 +314,7 @@ export function UserAuth({ onBack, onAuthenticated, onNavigate }: UserAuthProps)
             <div>
               <h1 className="text-xl font-bold">User Security Portal</h1>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Supabase Auth &bull; RLS Protected &bull; Admin-Gated Onboarding
+                Supabase Auth &bull; RLS Protected &bull; Intrusion Monitored
               </p>
             </div>
           </div>
@@ -236,6 +324,8 @@ export function UserAuth({ onBack, onAuthenticated, onNavigate }: UserAuthProps)
               className={`mb-5 p-4 rounded-xl border text-sm ${
                 notice.type === 'pending'
                   ? 'bg-amber-500/10 border-amber-500/30 text-amber-800 dark:text-amber-200'
+                  : notice.type === 'info'
+                  ? 'bg-cyan-500/10 border-cyan-500/30 text-cyan-800 dark:text-cyan-200'
                   : 'bg-red-500/10 border-red-500/30 text-red-800 dark:text-red-200'
               }`}
             >
@@ -256,183 +346,220 @@ export function UserAuth({ onBack, onAuthenticated, onNavigate }: UserAuthProps)
             </div>
           )}
 
-          <>
-            <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/80 mb-6">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('login');
-                    setError('');
-                  }}
-                  className={`py-2 rounded-lg text-sm font-medium transition-colors flex items-center justify-center gap-1.5 ${
-                    mode === 'login'
-                      ? 'bg-white dark:bg-slate-900 text-cyan-600 dark:text-cyan-400 shadow-sm'
-                      : 'text-slate-600 dark:text-slate-400'
-                  }`}
-                >
-                  <LogIn className="w-4 h-4" />
-                  Sign In
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('register');
-                    setError('');
-                  }}
-                  className={`py-2 rounded-lg text-sm font-medium transition-colors flex items-center justify-center gap-1.5 ${
-                    mode === 'register'
-                      ? 'bg-white dark:bg-slate-900 text-cyan-600 dark:text-cyan-400 shadow-sm'
-                      : 'text-slate-600 dark:text-slate-400'
-                  }`}
-                >
-                  <UserPlus className="w-4 h-4" />
-                  Register
-                </button>
-              </div>
-
-              {mode === 'login' ? (
-                <form onSubmit={handleLogin} className="space-y-4">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                      Email Address
-                    </label>
-                    <div className="relative">
-                      <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
-                      <input
-                        type="text"
-                        required
-                        value={identifier}
-                        onChange={(e) => setIdentifier(e.target.value)}
-                        placeholder="you@domain.com"
-                        className="w-full pl-10 pr-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:border-cyan-500"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                      Password
-                    </label>
-                    <div className="relative">
-                      <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
-                      <input
-                        type="password"
-                        required
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder="••••••••••••"
-                        className="w-full pl-10 pr-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:border-cyan-500"
-                      />
-                    </div>
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={loading}
-                    className="w-full py-3 rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 disabled:opacity-50 text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-md shadow-cyan-500/20"
-                  >
-                    {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <LogIn className="w-4 h-4" />}
-                    Authenticate Session
-                  </button>
-                </form>
-              ) : (
-                <form onSubmit={handleRegister} className="space-y-4">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                      Username
-                    </label>
-                    <div className="relative">
-                      <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
-                      <input
-                        type="text"
-                        required
-                        value={username}
-                        onChange={(e) => setUsername(e.target.value)}
-                        placeholder="e.g. aarav_sec"
-                        className="w-full pl-10 pr-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:border-cyan-500"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                      Email Address
-                    </label>
-                    <div className="relative">
-                      <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
-                      <input
-                        type="email"
-                        required
-                        value={email}
-                        onChange={(e) => setEmail(e.target.value)}
-                        placeholder="you@domain.com"
-                        className="w-full pl-10 pr-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:border-cyan-500"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                      Password (min. 8 characters)
-                    </label>
-                    <div className="relative">
-                      <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
-                      <input
-                        type="password"
-                        required
-                        minLength={8}
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder="Create strong password"
-                        className="w-full pl-10 pr-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:border-cyan-500"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                      Confirm Password
-                    </label>
-                    <div className="relative">
-                      <CheckCircle2 className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
-                      <input
-                        type="password"
-                        required
-                        minLength={8}
-                        value={confirmPassword}
-                        onChange={(e) => setConfirmPassword(e.target.value)}
-                        placeholder="Re-enter password"
-                        className="w-full pl-10 pr-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:border-cyan-500"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/70 text-xs text-slate-600 dark:text-slate-300">
-                    New accounts are created with <strong>PENDING</strong> status and require approval from an authorized administrator before dashboard access is granted.
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={loading}
-                    className="w-full py-3 rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 disabled:opacity-50 text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-md shadow-cyan-500/20"
-                  >
-                    {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <UserPlus className="w-4 h-4" />}
-                    Create Account &amp; Request Approval
-                  </button>
-                </form>
-              )}
-          </>
-
-          <div className="mt-6 pt-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500">
-            <span>System Administrator?</span>
+          <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/80 mb-6">
             <button
               type="button"
-              onClick={() => onNavigate('admin-auth')}
-              className="font-semibold text-purple-600 dark:text-purple-400 hover:underline"
+              onClick={() => {
+                setMode('login');
+                setError('');
+              }}
+              className={`py-2 rounded-lg text-xs font-medium transition-colors flex items-center justify-center gap-1.5 ${
+                mode === 'login'
+                  ? 'bg-white dark:bg-slate-900 text-cyan-600 dark:text-cyan-400 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
             >
-              Switch to Admin Portal &rarr;
+              <LogIn className="w-3.5 h-3.5" />
+              Sign In
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMode('register');
+                setError('');
+              }}
+              className={`py-2 rounded-lg text-xs font-medium transition-colors flex items-center justify-center gap-1.5 ${
+                mode === 'register'
+                  ? 'bg-white dark:bg-slate-900 text-cyan-600 dark:text-cyan-400 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              Register
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMode('recovery');
+                setError('');
+              }}
+              className={`py-2 rounded-lg text-xs font-medium transition-colors flex items-center justify-center gap-1.5 ${
+                mode === 'recovery'
+                  ? 'bg-white dark:bg-slate-900 text-cyan-600 dark:text-cyan-400 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              Recover
             </button>
           </div>
+
+          {mode === 'login' && (
+            <form onSubmit={handleLogin} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Email Address
+                </label>
+                <div className="relative">
+                  <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
+                  <input
+                    type="email"
+                    required
+                    value={identifier}
+                    onChange={(e) => setIdentifier(e.target.value)}
+                    placeholder="you@domain.com"
+                    className="w-full pl-10 pr-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:border-cyan-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Password
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
+                  <input
+                    type="password"
+                    required
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="••••••••••••"
+                    className="w-full pl-10 pr-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:border-cyan-500"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full py-3 rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 disabled:opacity-50 text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-md shadow-cyan-500/20"
+              >
+                {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <LogIn className="w-4 h-4" />}
+                Authenticate Session
+              </button>
+            </form>
+          )}
+
+          {mode === 'register' && (
+            <form onSubmit={handleRegister} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Username
+                </label>
+                <div className="relative">
+                  <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
+                  <input
+                    type="text"
+                    required
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder="e.g. aarav_sec"
+                    className="w-full pl-10 pr-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:border-cyan-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Email Address
+                </label>
+                <div className="relative">
+                  <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
+                  <input
+                    type="email"
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="you@domain.com"
+                    className="w-full pl-10 pr-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:border-cyan-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Password (min. 8 characters)
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Create strong password"
+                    className="w-full pl-10 pr-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:border-cyan-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Confirm Password
+                </label>
+                <div className="relative">
+                  <CheckCircle2 className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Re-enter password"
+                    className="w-full pl-10 pr-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:border-cyan-500"
+                  />
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/70 text-xs text-slate-600 dark:text-slate-300">
+                New accounts are created with <strong>PENDING</strong> status and require administrator approval before dashboard access is granted.
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full py-3 rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 disabled:opacity-50 text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-md shadow-cyan-500/20"
+              >
+                {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <UserPlus className="w-4 h-4" />}
+                Create Account &amp; Request Approval
+              </button>
+            </form>
+          )}
+
+          {mode === 'recovery' && (
+            <form onSubmit={handlePasswordRecovery} className="space-y-4">
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                Enter your registered email address to receive a Supabase Auth password recovery link.
+              </p>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Registered Email Address
+                </label>
+                <div className="relative">
+                  <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
+                  <input
+                    type="email"
+                    required
+                    value={recoveryEmail}
+                    onChange={(e) => setRecoveryEmail(e.target.value)}
+                    placeholder="you@domain.com"
+                    className="w-full pl-10 pr-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:border-cyan-500"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full py-3 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white font-semibold text-sm flex items-center justify-center gap-2"
+              >
+                {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <KeyRound className="w-4 h-4" />}
+                Send Password Recovery Link
+              </button>
+            </form>
+          )}
         </div>
       </div>
     </div>
