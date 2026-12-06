@@ -12,11 +12,12 @@ This guide covers a safe first deployment. Do not deploy to production until the
    - `supabase/migrations/003_functions_and_triggers.sql`
    - `supabase/migrations/004_security_hardening.sql`
    - `supabase/migrations/005_production_upgrades.sql`
+   - `supabase/migrations/006_vault_folders_and_monitoring.sql`
 4. Register your own user from the app and verify the email.
 5. In **Authentication → Users**, copy that user's UUID.
 6. Use the first-admin SQL from `README.md` to grant admin to that exact account only.
 
-Migration 005 enables server-verified single-use WebAuthn challenges, emergency lockdown state persistence, trusted device tracking, and expanded user preferences.
+Migrations 005 and 006 enable server-verified single-use WebAuthn challenges, emergency lockdown state, owner-only Vault folders/categories/AAD binding, real-time API traffic logging, configurable firewall rule/rate-limit persistence, and enriched 3-tier IDS incident metadata.
 
 ## B. Configure environment variables
 

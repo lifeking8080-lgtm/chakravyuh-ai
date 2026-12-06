@@ -27,6 +27,13 @@ import {
   Unlock,
   Sparkles,
   Info,
+  Network,
+  ArrowDownLeft,
+  ArrowUpRight,
+  Sliders,
+  FlaskConical,
+  Database,
+  Server,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -57,6 +64,11 @@ import type {
   SecurityEventRecord,
   WebAuthnCredentialRecord,
   SystemSecurityState,
+  SystemSecurityConfig,
+  FirewallRulesConfig,
+  TrafficLogEntry,
+  TrafficSummarySnapshot,
+  ThreeTierThreatStatus,
   HealthStatus,
   RealIdsAnalysisSnapshot,
   AdminIdsAnalysisResult,
@@ -69,6 +81,7 @@ interface AdminDashboardProps {
 
 type AdminTab =
   | 'overview'
+  | 'traffic'
   | 'approvals'
   | 'users'
   | 'threats'
@@ -144,10 +157,30 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
     activated_by_email: null,
     activated_at: null,
   });
+  const [securityConfig, setSecurityConfig] = useState<SystemSecurityConfig>({
+    firewall_enabled: true,
+    ids_enabled: true,
+    firewall_rules: {
+      sqli: true,
+      xss: true,
+      path_traversal: true,
+      command_injection: true,
+      null_byte: true,
+      rate_limiting: true,
+      scanner_block: true,
+    },
+    rate_limit_general: 120,
+    rate_limit_sensitive: 25,
+  });
+  const [trafficSummary, setTrafficSummary] = useState<TrafficSummarySnapshot | null>(null);
   const [healthStatus, setHealthStatus] = useState<HealthStatus | null>(null);
 
   // Filters & Forms
   const [userSearch, setUserSearch] = useState('');
+  const [userStatusFilter, setUserStatusFilter] = useState<'all' | 'pending' | 'approved' | 'restricted'>('all');
+  const [trafficDirectionFilter, setTrafficDirectionFilter] = useState<'all' | 'incoming' | 'outgoing'>('all');
+  const [trafficActionFilter, setTrafficActionFilter] = useState<'all' | 'allowed' | 'blocked' | 'throttled' | 'error'>('all');
+  const [idsAlertFilter, setIdsAlertFilter] = useState<'all' | 'open' | 'confirmed_incident' | 'suspicious_activity' | 'test'>('all');
   const [newBlockIp, setNewBlockIp] = useState('');
   const [newBlockReason, setNewBlockReason] = useState('');
 
@@ -203,7 +236,9 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
             auditLogs: AdminAuditLogRecord[];
             securityEvents: SecurityEventRecord[];
             systemLockdown: SystemSecurityState;
+            systemSecurityConfig?: SystemSecurityConfig;
             idsAnalysis?: RealIdsAnalysisSnapshot;
+            trafficSummary?: TrafficSummarySnapshot;
           }>('/api/admin/overview'),
           apiRequest<HealthStatus>('/api/health'),
           supabase
@@ -215,6 +250,21 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
 
         if (healthRes.ok && healthRes.data) {
           setHealthStatus(healthRes.data);
+          if (!apiRes.ok || !apiRes.data?.systemSecurityConfig) {
+            setSecurityConfig((prev) => ({
+              firewall_enabled:
+                typeof healthRes.data?.firewallEnabled === 'boolean'
+                  ? healthRes.data.firewallEnabled
+                  : prev.firewall_enabled,
+              ids_enabled:
+                typeof healthRes.data?.idsEnabled === 'boolean'
+                  ? healthRes.data.idsEnabled
+                  : prev.ids_enabled,
+              firewall_rules: healthRes.data?.firewallRules || prev.firewall_rules,
+              rate_limit_general: healthRes.data?.rateLimitGeneral || prev.rate_limit_general,
+              rate_limit_sensitive: healthRes.data?.rateLimitSensitive || prev.rate_limit_sensitive,
+            }));
+          }
         }
 
         if (passkeyRes.data) {
@@ -233,8 +283,14 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
           if (apiRes.data.systemLockdown) {
             setSystemLockdown(apiRes.data.systemLockdown);
           }
+          if (apiRes.data.systemSecurityConfig) {
+            setSecurityConfig(apiRes.data.systemSecurityConfig);
+          }
           if (apiRes.data.idsAnalysis) {
             setIdsAnalysis(apiRes.data.idsAnalysis);
+          }
+          if (apiRes.data.trafficSummary) {
+            setTrafficSummary(apiRes.data.trafficSummary);
           }
           return;
         }
@@ -362,6 +418,42 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
         }
         if (effectiveType === 'lockdown_updated') {
           setSystemLockdown(payload as unknown as SystemSecurityState);
+          return;
+        }
+        if (effectiveType === 'security_config_updated') {
+          setSecurityConfig(payload as unknown as SystemSecurityConfig);
+          return;
+        }
+        if (effectiveType === 'traffic_event') {
+          const entry = payload as unknown as TrafficLogEntry;
+          setTrafficSummary((prev) => {
+            const base: TrafficSummarySnapshot = prev || {
+              collectedSince: entry.created_at || new Date().toISOString(),
+              lastEventCollectedAt: entry.created_at || null,
+              totalIncoming: 0,
+              totalOutgoing: 0,
+              failedRequests: 0,
+              blockedOrThrottledRequests: 0,
+              avgLatencyMs: 0,
+              recentLogs: [],
+            };
+            const deduped = [entry, ...base.recentLogs.filter((l) => l.id !== entry.id)].slice(0, 150);
+            const totalCount = base.totalIncoming + base.totalOutgoing + 1;
+            const weightedLatency =
+              Math.round(((base.avgLatencyMs * Math.max(0, totalCount - 1) + (entry.latency_ms || 0)) / totalCount) * 10) / 10;
+            return {
+              ...base,
+              lastEventCollectedAt: entry.created_at || base.lastEventCollectedAt,
+              totalIncoming: base.totalIncoming + (entry.direction === 'incoming' ? 1 : 0),
+              totalOutgoing: base.totalOutgoing + (entry.direction === 'outgoing' ? 1 : 0),
+              failedRequests: base.failedRequests + (entry.status_code >= 400 ? 1 : 0),
+              blockedOrThrottledRequests:
+                base.blockedOrThrottledRequests +
+                (entry.action === 'blocked' || entry.action === 'throttled' ? 1 : 0),
+              avgLatencyMs: weightedLatency,
+              recentLogs: deduped,
+            };
+          });
           return;
         }
         if (effectiveType === 'blocked_ip_updated') {
@@ -627,6 +719,7 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
 
   const handleResolveAlert = async (alertId: string) => {
     setActionBusy(alertId);
+    setBanner(null);
     try {
       const res = await apiRequest<{ ok?: boolean; alert?: IdsAlertRecord }>(
         `/api/admin/ids-alerts/${encodeURIComponent(alertId)}/resolve`,
@@ -639,7 +732,7 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
           setBanner({ type: 'err', text: res.error || 'Failed to resolve IDS alert.' });
           return;
         }
-        await supabase
+        const { error: dbErr } = await supabase
           .from('ids_alerts')
           .update({
             resolved: true,
@@ -647,6 +740,10 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
             resolved_at: new Date().toISOString(),
           })
           .eq('id', alertId);
+        if (dbErr) {
+          setBanner({ type: 'err', text: `Unable to resolve IDS alert: ${dbErr.message}` });
+          return;
+        }
       }
       setIdsAlerts((prev) =>
         prev.map((a) =>
@@ -655,6 +752,7 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
             : a
         )
       );
+      setBanner({ type: 'ok', text: 'IDS alert marked as resolved.' });
       void loadGovernanceData({ silent: true });
     } finally {
       setActionBusy(null);
@@ -677,7 +775,7 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
           setBanner({ type: 'err', text: res.error || 'Failed to block IP.' });
           return;
         }
-        await supabase.from('blocked_ips').upsert(
+        const { error: dbErr } = await supabase.from('blocked_ips').upsert(
           {
             ip_address: cleanIp,
             reason: finalReason,
@@ -686,6 +784,10 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
           },
           { onConflict: 'ip_address' }
         );
+        if (dbErr) {
+          setBanner({ type: 'err', text: `Failed to persist blocked IP ${cleanIp}: ${dbErr.message}` });
+          return;
+        }
       }
       if (res.data?.record) {
         setBlockedIps((prev) => upsertById(prev, res.data!.record!));
@@ -716,6 +818,100 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
     }
   };
 
+  const handleRefreshTraffic = async () => {
+    setActionBusy('refresh-traffic');
+    try {
+      const [trafficRes, healthRes] = await Promise.all([
+        apiRequest<TrafficSummarySnapshot>('/api/admin/traffic?limit=120'),
+        apiRequest<HealthStatus>('/api/health'),
+      ]);
+      if (trafficRes.ok && trafficRes.data) {
+        setTrafficSummary(trafficRes.data);
+      } else if (trafficRes.error) {
+        setBanner({ type: 'err', text: trafficRes.error });
+      }
+      if (healthRes.ok && healthRes.data) {
+        setHealthStatus(healthRes.data);
+      }
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleSaveSecurityConfig = async (overrideConfig?: Partial<SystemSecurityConfig>) => {
+    const nextConfig: SystemSecurityConfig = {
+      ...securityConfig,
+      ...overrideConfig,
+      firewall_rules: {
+        ...securityConfig.firewall_rules,
+        ...(overrideConfig?.firewall_rules || {}),
+      },
+      rate_limit_general: Math.min(
+        1000,
+        Math.max(10, Number(overrideConfig?.rate_limit_general ?? securityConfig.rate_limit_general) || 120)
+      ),
+      rate_limit_sensitive: Math.min(
+        300,
+        Math.max(3, Number(overrideConfig?.rate_limit_sensitive ?? securityConfig.rate_limit_sensitive) || 25)
+      ),
+    };
+
+    setActionBusy('save-firewall-config');
+    setBanner(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        config: SystemSecurityConfig;
+        persistedToDb: boolean;
+        dbWarning?: string | null;
+      }>('/api/admin/firewall/config', {
+        method: 'POST',
+        body: JSON.stringify(nextConfig),
+      });
+
+      if (!res.ok || !res.data) {
+        setBanner({ type: 'err', text: res.error || 'Failed to update gateway security rules.' });
+        return;
+      }
+
+      setSecurityConfig(res.data.config);
+      setBanner({
+        type: 'ok',
+        text: res.data.dbWarning
+          ? `Security configuration active in gateway memory (${res.data.dbWarning})`
+          : `Gateway security configuration saved (Firewall: ${res.data.config.firewall_enabled ? 'ON' : 'OFF'}, IDS: ${res.data.config.ids_enabled ? 'ON' : 'OFF'}).`,
+      });
+      void loadGovernanceData({ silent: true });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleControlledIdsTest = async () => {
+    setActionBusy('ids-controlled-test');
+    setBanner(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; alert?: IdsAlertRecord }>(
+        '/api/admin/ids/controlled-test',
+        { method: 'POST' }
+      );
+      if (!res.ok || !res.data) {
+        setBanner({ type: 'err', text: res.error || 'Unable to execute controlled IDS diagnostic test.' });
+        return;
+      }
+      if (res.data.alert) {
+        setIdsAlerts((prev) => upsertById(prev, res.data!.alert!));
+      }
+      setBanner({
+        type: 'ok',
+        text: 'Controlled IDS diagnostic test event logged and tagged (is_test_event=true). This does not count as a real intrusion.',
+      });
+      void loadGovernanceData({ silent: true });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
   const handleAddBlockedIp = async (e: React.FormEvent) => {
     e.preventDefault();
     const ip = newBlockIp.trim();
@@ -734,7 +930,7 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
           setBanner({ type: 'err', text: res.error || 'Failed to block IP.' });
           return;
         }
-        await supabase.from('blocked_ips').upsert(
+        const { error: dbErr } = await supabase.from('blocked_ips').upsert(
           {
             ip_address: ip,
             reason,
@@ -743,6 +939,10 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
           },
           { onConflict: 'ip_address' }
         );
+        if (dbErr) {
+          setBanner({ type: 'err', text: `Failed to block IP ${ip}: ${dbErr.message}` });
+          return;
+        }
       }
       if (res.data?.record) {
         setBlockedIps((prev) => upsertById(prev, res.data!.record!));
@@ -769,7 +969,14 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
           setBanner({ type: 'err', text: res.error || 'Failed to unblock IP.' });
           return;
         }
-        await supabase.from('blocked_ips').update({ is_active: false }).eq('ip_address', ipAddress);
+        const { error: dbErr } = await supabase
+          .from('blocked_ips')
+          .update({ is_active: false })
+          .eq('ip_address', ipAddress);
+        if (dbErr) {
+          setBanner({ type: 'err', text: `Failed to unblock IP ${ipAddress}: ${dbErr.message}` });
+          return;
+        }
       }
       setBlockedIps((prev) =>
         prev.map((b) => (b.ip_address === ipAddress ? { ...b, is_active: false } : b))
@@ -914,9 +1121,14 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
       if (res.ok && res.data) {
         setAdminProfile((prev) => ({ ...prev, webauthn_enabled: res.data!.remaining > 0 }));
       } else if (res.status === 0 || res.status === 503) {
-        await supabase.from('webauthn_credentials').delete().eq('id', id);
+        const { error: dbErr } = await supabase.from('webauthn_credentials').delete().eq('id', id);
+        if (dbErr) {
+          setBanner({ type: 'err', text: dbErr.message });
+          return;
+        }
       } else if (res.error) {
         setBanner({ type: 'err', text: res.error });
+        return;
       }
       await loadGovernanceData();
     } finally {
@@ -982,17 +1194,68 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
   };
 
   const pendingRequests = requests.filter((r) => r.status === 'pending');
-  const openAlerts = idsAlerts.filter((a) => !a.resolved);
+  const openAlerts = idsAlerts.filter((a) => !a.resolved && a.metadata?.is_test_event !== true);
   const filteredUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase();
-    if (!q) return users;
-    return users.filter(
-      (u) =>
+    return users.filter((u) => {
+      if (userStatusFilter === 'pending' && u.status !== 'pending') return false;
+      if (userStatusFilter === 'approved' && u.status !== 'approved') return false;
+      if (
+        userStatusFilter === 'restricted' &&
+        u.status !== 'suspended' &&
+        u.status !== 'revoked' &&
+        u.status !== 'rejected'
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         u.username.toLowerCase().includes(q) ||
         u.email.toLowerCase().includes(q) ||
         u.status.toLowerCase().includes(q)
-    );
-  }, [users, userSearch]);
+      );
+    });
+  }, [users, userSearch, userStatusFilter]);
+
+  const filteredTrafficLogs = useMemo(() => {
+    const list = trafficSummary?.recentLogs || [];
+    return list.filter((entry) => {
+      if (trafficDirectionFilter !== 'all' && entry.direction !== trafficDirectionFilter) return false;
+      if (trafficActionFilter !== 'all' && entry.action !== trafficActionFilter) return false;
+      return true;
+    });
+  }, [trafficSummary, trafficDirectionFilter, trafficActionFilter]);
+
+  const activeBlockedIpSet = useMemo(
+    () => new Set(blockedIps.filter((b) => b.is_active).map((b) => b.ip_address)),
+    [blockedIps]
+  );
+
+  const getThreeTierStatus = (alert: IdsAlertRecord): ThreeTierThreatStatus => {
+    const metaTier = alert.metadata?.three_tier_status;
+    if (
+      metaTier === 'normal_activity' ||
+      metaTier === 'suspicious_activity' ||
+      metaTier === 'confirmed_incident'
+    ) {
+      return metaTier;
+    }
+    if (alert.metadata?.is_test_event === true) return 'normal_activity';
+    if (alert.severity === 'critical' || alert.severity === 'high') return 'confirmed_incident';
+    return 'suspicious_activity';
+  };
+
+  const filteredIdsAlerts = useMemo(() => {
+    return idsAlerts.filter((alert) => {
+      const isTest = alert.metadata?.is_test_event === true;
+      const tier = getThreeTierStatus(alert);
+      if (idsAlertFilter === 'open') return !alert.resolved && !isTest;
+      if (idsAlertFilter === 'confirmed_incident') return tier === 'confirmed_incident' && !isTest;
+      if (idsAlertFilter === 'suspicious_activity') return tier === 'suspicious_activity' && !isTest;
+      if (idsAlertFilter === 'test') return isTest;
+      return true;
+    });
+  }, [idsAlerts, idsAlertFilter]);
 
   const telemetryChartData = useMemo(
     () => [
@@ -1320,11 +1583,18 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
         <div className="flex flex-wrap gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
           {(
             [
-              { id: 'overview', label: 'Live Telemetry', icon: Activity },
+              { id: 'overview', label: 'Overview & Health', icon: Activity },
+              {
+                id: 'traffic',
+                label: `Traffic Monitor (${
+                  trafficSummary ? trafficSummary.totalIncoming + trafficSummary.totalOutgoing : 0
+                })`,
+                icon: Network,
+              },
               { id: 'approvals', label: `Approvals (${pendingRequests.length})`, icon: UserCheck },
               { id: 'users', label: `Users (${users.length})`, icon: Users },
               { id: 'threats', label: `IDS Alerts (${openAlerts.length})`, icon: Eye },
-              { id: 'firewall', label: 'Firewall & IPs', icon: Shield },
+              { id: 'firewall', label: 'Firewall & Rules', icon: Shield },
               { id: 'ai', label: 'Admin AI Analyst', icon: Bot },
               { id: 'audit', label: 'Audit Trail', icon: FileText },
               { id: 'owner-auth', label: 'Owner Security', icon: Fingerprint },
@@ -1393,36 +1663,97 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
                 )}
               </div>
 
-              <div className="lg:col-span-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4">
-                <h3 className="font-bold text-base">Gateway System Health Monitor</h3>
-                <div className="space-y-2.5 text-xs">
-                  <div className="flex items-center justify-between p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+              <div className="lg:col-span-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-bold text-base flex items-center gap-2">
+                    <Server className="w-4 h-4 text-purple-500" />
+                    Real-Time System Health Monitor
+                  </h3>
+                  <span className="text-[11px] font-mono text-slate-500">
+                    {typeof healthStatus?.latencyMs === 'number' ? `${healthStatus.latencyMs}ms probe` : 'Live'}
+                  </span>
+                </div>
+                <div className="space-y-2 text-xs">
+                  <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
                     <span className="text-slate-500">Backend Security Gateway</span>
-                    <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                      {healthStatus?.ok ? 'Online' : 'Unreachable'}
+                    <span
+                      className={`font-semibold ${
+                        healthStatus?.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-500'
+                      }`}
+                    >
+                      {healthStatus?.ok
+                        ? `Online (${healthStatus.uptimeSeconds ?? 0}s uptime)`
+                        : 'Unreachable'}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                    <span className="text-slate-500">Supabase Service Role</span>
+                  <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <span className="text-slate-500 flex items-center gap-1.5">
+                      <Database className="w-3.5 h-3.5" />
+                      PostgreSQL DB Connectivity
+                    </span>
+                    <span
+                      className={`font-semibold ${
+                        healthStatus?.supabaseConnected
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : healthStatus?.supabaseConfigured
+                          ? 'text-amber-500'
+                          : 'text-slate-500'
+                      }`}
+                    >
+                      {healthStatus?.supabaseConnected
+                        ? `Connected (${healthStatus.supabaseDbLatencyMs ?? '—'}ms ping)`
+                        : healthStatus?.supabaseConfigured
+                        ? 'Configured / Ping Degraded'
+                        : 'Not Configured'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <span className="text-slate-500">Supabase Auth Service</span>
+                    <span
+                      className={`font-semibold uppercase text-[11px] ${
+                        healthStatus?.authServiceStatus === 'healthy'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : healthStatus?.authServiceStatus === 'degraded'
+                          ? 'text-amber-500'
+                          : 'text-slate-500'
+                      }`}
+                    >
+                      {healthStatus?.authServiceStatus || 'unknown'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <span className="text-slate-500">Layer 1 Firewall &amp; Layer 2 IDS</span>
                     <span className="font-semibold">
-                      {healthStatus?.supabaseConfigured ? 'Connected' : 'Not Configured'}
+                      <span className={securityConfig.firewall_enabled ? 'text-emerald-500' : 'text-red-500'}>
+                        FW: {securityConfig.firewall_enabled ? 'ON' : 'OFF'}
+                      </span>{' '}
+                      &bull;{' '}
+                      <span className={securityConfig.ids_enabled ? 'text-emerald-500' : 'text-amber-500'}>
+                        IDS: {securityConfig.ids_enabled ? 'ON' : 'OFF'}
+                      </span>
                     </span>
                   </div>
-                  <div className="flex items-center justify-between p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                    <span className="text-slate-500">AI Intelligence Engine</span>
+                  <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <span className="text-slate-500">AI Intelligence Provider</span>
                     <span className="font-semibold">
-                      {healthStatus?.groqConfigured ? 'Groq LLM + Rules' : 'Deterministic Rules'}
+                      {healthStatus?.groqConfigured
+                        ? 'Groq LLM + Rules'
+                        : healthStatus?.openAiConfigured
+                        ? 'OpenAI + Rules'
+                        : 'Deterministic Rules'}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                    <span className="text-slate-500">Gateway Uptime</span>
-                    <span className="font-mono">
-                      {typeof healthStatus?.uptimeSeconds === 'number'
-                        ? `${healthStatus.uptimeSeconds}s`
-                        : '—'}
+                  <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <span className="text-slate-500">Last Event Collected</span>
+                    <span className="font-mono text-[11px]">
+                      {trafficSummary?.lastEventCollectedAt || healthStatus?.lastEventCollectedAt
+                        ? new Date(
+                            (trafficSummary?.lastEventCollectedAt || healthStatus?.lastEventCollectedAt)!
+                          ).toLocaleTimeString()
+                        : 'Awaiting traffic'}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
                     <span className="text-slate-500">Security Lockdown Mode</span>
                     <span
                       className={`font-bold ${
@@ -1506,6 +1837,191 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
           </div>
         )}
 
+        {activeTab === 'traffic' && (
+          <div className="space-y-6">
+            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-bold text-base flex items-center gap-2">
+                    <Network className="w-4 h-4 text-cyan-500" />
+                    Real-Time Application &amp; Backend Traffic Monitor
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Actual incoming HTTP/API requests and measurable outgoing backend service calls (Supabase DB, LLM providers, Resend email). Never fabricated.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={actionBusy === 'refresh-traffic'}
+                  onClick={handleRefreshTraffic}
+                  className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${actionBusy === 'refresh-traffic' ? 'animate-spin' : ''}`}
+                  />
+                  Refresh Traffic Snapshot
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs">
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-slate-500">Incoming API Requests</div>
+                  <div className="text-xl font-extrabold text-cyan-600 dark:text-cyan-400 mt-1">
+                    {trafficSummary?.totalIncoming ?? 0}
+                  </div>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-slate-500">Outgoing Service Calls</div>
+                  <div className="text-xl font-extrabold text-purple-600 dark:text-purple-400 mt-1">
+                    {trafficSummary?.totalOutgoing ?? 0}
+                  </div>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-slate-500">Avg Latency</div>
+                  <div className="text-xl font-extrabold mt-1">
+                    {trafficSummary?.avgLatencyMs ?? 0} ms
+                  </div>
+                </div>
+                <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/25">
+                  <div className="text-amber-700 dark:text-amber-300">Failed (4xx/5xx)</div>
+                  <div className="text-xl font-extrabold text-amber-600 dark:text-amber-400 mt-1">
+                    {trafficSummary?.failedRequests ?? 0}
+                  </div>
+                </div>
+                <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/25 col-span-2 md:col-span-1">
+                  <div className="text-red-700 dark:text-red-300">Blocked / Throttled</div>
+                  <div className="text-xl font-extrabold text-red-600 dark:text-red-400 mt-1">
+                    {trafficSummary?.blockedOrThrottledRequests ?? 0}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <div className="flex flex-wrap gap-1.5 text-xs">
+                  {(['all', 'incoming', 'outgoing'] as const).map((dir) => (
+                    <button
+                      key={dir}
+                      type="button"
+                      onClick={() => setTrafficDirectionFilter(dir)}
+                      className={`px-3 py-1.5 rounded-lg border font-medium capitalize ${
+                        trafficDirectionFilter === dir
+                          ? 'bg-purple-600 text-white border-purple-600'
+                          : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {dir === 'all' ? 'All Directions' : dir}
+                    </button>
+                  ))}
+                  {(['all', 'allowed', 'blocked', 'throttled', 'error'] as const).map((act) => (
+                    <button
+                      key={act}
+                      type="button"
+                      onClick={() => setTrafficActionFilter(act)}
+                      className={`px-3 py-1.5 rounded-lg border font-medium capitalize ${
+                        trafficActionFilter === act
+                          ? 'bg-cyan-600 text-white border-cyan-600'
+                          : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {act === 'all' ? 'All Outcomes' : act}
+                    </button>
+                  ))}
+                </div>
+                <div className="text-[11px] text-slate-500 font-mono">
+                  {trafficSummary?.lastEventCollectedAt
+                    ? `Last event: ${new Date(trafficSummary.lastEventCollectedAt).toLocaleString()}`
+                    : 'No traffic collected since gateway start'}
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                {filteredTrafficLogs.length === 0 ? (
+                  <div className="p-6 rounded-xl bg-slate-50 dark:bg-slate-950 border border-dashed border-slate-300 dark:border-slate-800 text-center text-xs text-slate-500">
+                    No matching real-time API traffic events in buffer yet. Trigger login, vault, URL check, or AI requests to observe live telemetry.
+                  </div>
+                ) : (
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                        <th className="py-2 pr-3">Time</th>
+                        <th className="py-2 pr-3">Dir</th>
+                        <th className="py-2 pr-3">Method &amp; Endpoint</th>
+                        <th className="py-2 pr-3">Target</th>
+                        <th className="py-2 pr-3">Status</th>
+                        <th className="py-2 pr-3">Latency</th>
+                        <th className="py-2 pr-3">Source IP</th>
+                        <th className="py-2 text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                      {filteredTrafficLogs.slice(0, 80).map((log) => (
+                        <tr key={log.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-950/60">
+                          <td className="py-2 pr-3 whitespace-nowrap font-mono text-[11px] text-slate-500">
+                            {new Date(log.created_at).toLocaleTimeString()}
+                          </td>
+                          <td className="py-2 pr-3 whitespace-nowrap">
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                log.direction === 'incoming'
+                                  ? 'bg-cyan-500/10 text-cyan-600 dark:text-cyan-400'
+                                  : 'bg-purple-500/10 text-purple-600 dark:text-purple-400'
+                              }`}
+                            >
+                              {log.direction === 'incoming' ? (
+                                <ArrowDownLeft className="w-3 h-3" />
+                              ) : (
+                                <ArrowUpRight className="w-3 h-3" />
+                              )}
+                              {log.direction === 'incoming' ? 'IN' : 'OUT'}
+                            </span>
+                          </td>
+                          <td className="py-2 pr-3 font-mono max-w-xs truncate" title={log.endpoint}>
+                            <span className="font-bold mr-1.5">{log.method}</span>
+                            {log.endpoint}
+                          </td>
+                          <td className="py-2 pr-3 font-mono text-[11px] text-slate-500">
+                            {log.service_target}
+                          </td>
+                          <td className="py-2 pr-3 font-mono font-bold">
+                            <span
+                              className={
+                                log.status_code >= 500
+                                  ? 'text-red-500'
+                                  : log.status_code >= 400
+                                  ? 'text-amber-500'
+                                  : 'text-emerald-600 dark:text-emerald-400'
+                              }
+                            >
+                              {log.status_code}
+                            </span>
+                          </td>
+                          <td className="py-2 pr-3 font-mono whitespace-nowrap">{log.latency_ms} ms</td>
+                          <td className="py-2 pr-3 font-mono text-[11px] text-slate-500">
+                            {log.source_ip || 'internal'}
+                          </td>
+                          <td className="py-2 text-right">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                log.action === 'allowed'
+                                  ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                                  : log.action === 'throttled'
+                                  ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                                  : 'bg-red-500/10 text-red-600 dark:text-red-400'
+                              }`}
+                            >
+                              {log.action}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
         {activeTab === 'approvals' && (
           <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6">
             <h3 className="font-bold text-base mb-4">Registration Approval Queue</h3>
@@ -1573,9 +2089,14 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
         )}
 
         {activeTab === 'users' && (
-          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 overflow-x-auto">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
-              <h3 className="font-bold text-base">All Registered Accounts</h3>
+          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 overflow-x-auto space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="font-bold text-base">All Registered Accounts</h3>
+                <p className="text-xs text-slate-500">
+                  Manage access lifecycle across all users. Private Vault records remain strictly unreadable to administrators.
+                </p>
+              </div>
               <div className="relative w-full sm:w-64">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
                 <input
@@ -1587,6 +2108,38 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
                 />
               </div>
             </div>
+
+            <div className="flex flex-wrap gap-1.5 text-xs">
+              {(
+                [
+                  { id: 'all', label: `All (${users.length})` },
+                  { id: 'pending', label: `Pending (${users.filter((u) => u.status === 'pending').length})` },
+                  { id: 'approved', label: `Approved (${users.filter((u) => u.status === 'approved').length})` },
+                  {
+                    id: 'restricted',
+                    label: `Suspended / Revoked / Rejected (${
+                      users.filter(
+                        (u) => u.status === 'suspended' || u.status === 'revoked' || u.status === 'rejected'
+                      ).length
+                    })`,
+                  },
+                ] as const
+              ).map((flt) => (
+                <button
+                  key={flt.id}
+                  type="button"
+                  onClick={() => setUserStatusFilter(flt.id)}
+                  className={`px-3 py-1.5 rounded-lg border font-medium ${
+                    userStatusFilter === flt.id
+                      ? 'bg-purple-600 text-white border-purple-600'
+                      : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {flt.label}
+                </button>
+              ))}
+            </div>
+
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
@@ -1632,9 +2185,20 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
                               type="button"
                               disabled={actionBusy === u.id}
                               onClick={() => handleUpdateUserStatus(u, 'approved')}
-                              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
+                              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1"
                             >
-                              Approve
+                              {actionBusy === u.id && <Loader2 className="w-3 h-3 animate-spin" />}
+                              {u.status === 'suspended' || u.status === 'revoked' ? 'Restore' : 'Approve'}
+                            </button>
+                          )}
+                          {u.status === 'pending' && (
+                            <button
+                              type="button"
+                              disabled={actionBusy === u.id}
+                              onClick={() => handleUpdateUserStatus(u, 'rejected')}
+                              className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-60 text-white font-semibold"
+                            >
+                              Reject
                             </button>
                           )}
                           {u.status === 'approved' && (
@@ -1643,15 +2207,16 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
                                 type="button"
                                 disabled={actionBusy === u.id}
                                 onClick={() => handleUpdateUserStatus(u, 'suspended')}
-                                className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold"
+                                className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1"
                               >
+                                {actionBusy === u.id && <Loader2 className="w-3 h-3 animate-spin" />}
                                 Suspend
                               </button>
                               <button
                                 type="button"
                                 disabled={actionBusy === u.id}
                                 onClick={() => handleUpdateUserStatus(u, 'revoked')}
-                                className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white font-semibold inline-flex items-center gap-1"
+                                className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1"
                               >
                                 <Ban className="w-3 h-3" />
                                 Revoke
@@ -1672,10 +2237,19 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
           <div className="space-y-6">
             {/* Intelligent IDS Real-Time Correlation & Classification */}
             <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-5">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <h3 className="font-bold text-base">Intelligent IDS Threat Intelligence</h3>
+                    <span
+                      className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                        securityConfig.ids_enabled
+                          ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                          : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                      }`}
+                    >
+                      IDS: {securityConfig.ids_enabled ? 'Enabled' : 'Paused'}
+                    </span>
                     {idsAnalysis && (
                       <span
                         className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${
@@ -1693,35 +2267,63 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
                     )}
                   </div>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    24-hour real PostgreSQL &amp; gateway correlation distinguishing confirmed intrusions from potential behavioral anomalies
+                    3-tier classification (Normal Activity, Suspicious Activity, Confirmed Incident) backed strictly by real gateway telemetry
                   </p>
                 </div>
 
-                <button
-                  type="button"
-                  disabled={analyzingIds}
-                  onClick={handleRunIdsAnalysis}
-                  className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
-                >
-                  {analyzingIds ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Sparkles className="w-3.5 h-3.5" />
-                  )}
-                  {analyzingIds ? 'Analyzing Telemetry...' : 'Run Intelligent IDS Analysis'}
-                </button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={actionBusy === 'save-firewall-config'}
+                    onClick={() => handleSaveSecurityConfig({ ids_enabled: !securityConfig.ids_enabled })}
+                    className={`px-3 py-2 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 ${
+                      securityConfig.ids_enabled
+                        ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                        : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    }`}
+                  >
+                    {securityConfig.ids_enabled ? 'Pause IDS Monitoring' : 'Enable IDS Monitoring'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={actionBusy === 'ids-controlled-test'}
+                    onClick={handleControlledIdsTest}
+                    className="px-3 py-2 rounded-xl border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-700 dark:text-cyan-300 text-xs font-semibold inline-flex items-center gap-1.5"
+                    title="Triggers a labeled diagnostic self-test alert (is_test_event=true) to verify live IDS logging & SSE without fabricating threats"
+                  >
+                    {actionBusy === 'ids-controlled-test' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <FlaskConical className="w-3.5 h-3.5" />
+                    )}
+                    Controlled IDS Self-Test
+                  </button>
+                  <button
+                    type="button"
+                    disabled={analyzingIds}
+                    onClick={handleRunIdsAnalysis}
+                    className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    {analyzingIds ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    {analyzingIds ? 'Analyzing...' : 'Run Intelligent IDS Analysis'}
+                  </button>
+                </div>
               </div>
 
               {idsAnalysis && (
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
                   <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/25">
-                    <div className="text-red-700 dark:text-red-300 font-medium">Confirmed Threats</div>
+                    <div className="text-red-700 dark:text-red-300 font-medium">Confirmed Incidents</div>
                     <div className="text-xl font-extrabold text-red-600 dark:text-red-400 mt-1">
                       {idsAnalysis.confirmedThreatsCount}
                     </div>
                   </div>
                   <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/25">
-                    <div className="text-amber-700 dark:text-amber-300 font-medium">Potential Anomalies</div>
+                    <div className="text-amber-700 dark:text-amber-300 font-medium">Suspicious Activity</div>
                     <div className="text-xl font-extrabold text-amber-600 dark:text-amber-400 mt-1">
                       {idsAnalysis.potentialThreatsCount}
                     </div>
@@ -1809,76 +2411,164 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
                 </div>
               )}
 
-              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400 flex items-start gap-2.5">
-                <Info className="w-4 h-4 text-cyan-500 shrink-0 mt-0.5" />
-                <div>
-                  <strong>Monitoring Scope &amp; Limitations:</strong> Real-time IDS monitors live Express Security Gateway API traffic, behavioral abuse bursts, scanner user-agents, authentication anomalies, and PostgreSQL firewall events. Raw L2–L4 packet capture (PCAP), Wi-Fi/Bluetooth scanning, and host OS process inspection are not accessible inside browser or cloud container runtimes.
+              <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400 space-y-2">
+                <div className="flex items-center gap-2 font-bold text-slate-800 dark:text-slate-200">
+                  <Info className="w-4 h-4 text-cyan-500 shrink-0" />
+                  Monitoring Layer Boundary &amp; Honest Capabilities
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  <div>
+                    <span className="font-semibold text-emerald-600 dark:text-emerald-400">Application &amp; Backend/API Levels:</span>{' '}
+                    Live inspection of HTTP requests, SQLi/XSS/injection signatures, rate limits, auth failures, sessions, and outbound service latency.
+                  </div>
+                  <div>
+                    <span className="font-semibold text-amber-600 dark:text-amber-400">Limited Device &amp; Unavailable Network Levels:</span>{' '}
+                    Only browser user-agent &amp; session metadata are observable. Raw L2–L4 packet capture (PCAP), Wi-Fi/Bluetooth scans, and host OS process inspection are not accessible.
+                  </div>
                 </div>
               </div>
             </div>
 
             {/* System-Wide IDS Alerts List */}
-            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6">
-              <h3 className="font-bold text-base mb-4">System-Wide Intrusion Detection (IDS) Alerts</h3>
-              {idsAlerts.length === 0 ? (
-                <p className="text-xs text-slate-500">No IDS alerts recorded.</p>
+            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <h3 className="font-bold text-base">System-Wide Intrusion Detection (IDS) Alerts</h3>
+                <div className="flex flex-wrap gap-1.5 text-xs">
+                  {(
+                    [
+                      { id: 'all', label: `All (${idsAlerts.length})` },
+                      { id: 'open', label: `Open Incidents (${openAlerts.length})` },
+                      { id: 'confirmed_incident', label: 'Confirmed Incidents' },
+                      { id: 'suspicious_activity', label: 'Suspicious Activity' },
+                      { id: 'test', label: 'Controlled Tests' },
+                    ] as const
+                  ).map((flt) => (
+                    <button
+                      key={flt.id}
+                      type="button"
+                      onClick={() => setIdsAlertFilter(flt.id)}
+                      className={`px-2.5 py-1 rounded-lg border font-medium ${
+                        idsAlertFilter === flt.id
+                          ? 'bg-purple-600 text-white border-purple-600'
+                          : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {flt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {filteredIdsAlerts.length === 0 ? (
+                <p className="text-xs text-slate-500">No matching IDS alerts recorded.</p>
               ) : (
                 <div className="space-y-3">
-                  {idsAlerts.map((alert) => {
-                    const classification =
-                      (alert.metadata?.classification as string | undefined) ||
-                      (alert.severity === 'critical' || alert.severity === 'high'
-                        ? 'confirmed_threat'
-                        : 'potential_threat');
+                  {filteredIdsAlerts.map((alert) => {
+                    const tier = getThreeTierStatus(alert);
+                    const isTest = alert.metadata?.is_test_event === true;
+                    const category =
+                      alert.category ||
+                      (typeof alert.metadata?.category === 'string' ? alert.metadata.category : null) ||
+                      'Gateway Security Telemetry';
+                    const requestRef =
+                      alert.request_ref ||
+                      (typeof alert.metadata?.request_ref === 'string' ? alert.metadata.request_ref : null);
+                    const recommendedResponse =
+                      alert.recommended_response ||
+                      (typeof alert.metadata?.recommended_response === 'string'
+                        ? alert.metadata.recommended_response
+                        : null);
+
                     return (
                       <div
                         key={alert.id}
-                        className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
+                        className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
                       >
-                        <div>
-                          <div className="flex flex-wrap items-center gap-2 mb-1">
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="font-bold">{alert.alert_type}</span>
+                            <span className="px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[10px] font-medium">
+                              {category}
+                            </span>
                             <span className="uppercase px-2 py-0.5 rounded bg-red-500/10 text-red-600 dark:text-red-400 font-semibold text-[10px]">
                               {alert.severity}
                             </span>
                             <span
                               className={`uppercase px-2 py-0.5 rounded font-semibold text-[10px] ${
-                                classification === 'confirmed_threat'
+                                tier === 'confirmed_incident'
                                   ? 'bg-red-500/15 text-red-700 dark:text-red-300'
-                                  : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                  : tier === 'suspicious_activity'
+                                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                  : 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
                               }`}
                             >
-                              {classification === 'confirmed_threat'
-                                ? 'Confirmed Threat'
-                                : 'Potential Anomaly'}
+                              {tier === 'confirmed_incident'
+                                ? 'Confirmed Incident'
+                                : tier === 'suspicious_activity'
+                                ? 'Suspicious Activity'
+                                : 'Normal Activity'}
                             </span>
-                            {alert.resolved && (
-                              <span className="uppercase px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-semibold text-[10px]">
-                                Resolved
+                            {isTest && (
+                              <span className="uppercase px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 font-bold text-[10px]">
+                                DIAGNOSTIC TEST
                               </span>
                             )}
+                            <span
+                              className={`uppercase px-2 py-0.5 rounded font-semibold text-[10px] ${
+                                alert.resolved
+                                  ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                                  : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              {alert.resolved ? 'Resolved' : 'Open'}
+                            </span>
                           </div>
                           <p className="text-slate-600 dark:text-slate-300">{alert.description}</p>
-                          <div className="text-[11px] text-slate-500 mt-1">
-                            Source IP: {alert.source_ip || 'unknown'} &bull;{' '}
-                            {new Date(alert.created_at).toLocaleString()}
+                          <div className="text-[11px] text-slate-500 flex flex-wrap gap-x-3 gap-y-0.5">
+                            <span className="font-mono">ID: {alert.id.slice(0, 8)}</span>
+                            <span>Source IP: {alert.source_ip || 'unknown'}</span>
+                            {requestRef && <span className="font-mono">Ref: {requestRef}</span>}
+                            <span>{new Date(alert.created_at).toLocaleString()}</span>
                           </div>
+                          {recommendedResponse && (
+                            <div className="text-[11px] text-purple-600 dark:text-purple-400">
+                              Recommended Response: {recommendedResponse}
+                            </div>
+                          )}
                         </div>
-                        {!alert.resolved && (
-                          <button
-                            type="button"
-                            disabled={actionBusy === alert.id}
-                            onClick={() => handleResolveAlert(alert.id)}
-                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1.5 shrink-0"
-                          >
-                            {actionBusy === alert.id ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            ) : (
-                              <CheckCircle2 className="w-3.5 h-3.5" />
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {alert.source_ip &&
+                            alert.source_ip !== 'unknown' &&
+                            !isTest &&
+                            !activeBlockedIpSet.has(alert.source_ip) && (
+                              <button
+                                type="button"
+                                disabled={actionBusy === `block:${alert.source_ip}`}
+                                onClick={() =>
+                                  handleQuickBlockIp(alert.source_ip!, `Blocked from IDS alert ${alert.alert_type}`)
+                                }
+                                className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1"
+                              >
+                                <Ban className="w-3.5 h-3.5" />
+                                Block IP
+                              </button>
                             )}
-                            Mark Resolved
-                          </button>
-                        )}
+                          {!alert.resolved && (
+                            <button
+                              type="button"
+                              disabled={actionBusy === alert.id}
+                              onClick={() => handleResolveAlert(alert.id)}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1.5"
+                            >
+                              {actionBusy === alert.id ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                              )}
+                              Mark Resolved
+                            </button>
+                          )}
+                        </div>
                       </div>
                     );
                   })}
@@ -1889,99 +2579,240 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
         )}
 
         {activeTab === 'firewall' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            <div className="lg:col-span-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6">
-              <h3 className="font-bold text-base mb-4">Active IP Blocklist</h3>
-              <form onSubmit={handleAddBlockedIp} className="space-y-3 mb-5">
-                <input
-                  type="text"
-                  required
-                  value={newBlockIp}
-                  onChange={(e) => setNewBlockIp(e.target.value)}
-                  placeholder="IPv4 or IPv6 address (e.g. 203.0.113.42)"
-                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-mono"
-                />
-                <input
-                  type="text"
-                  value={newBlockReason}
-                  onChange={(e) => setNewBlockReason(e.target.value)}
-                  placeholder="Reason for blocking"
-                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs"
-                />
+          <div className="space-y-6">
+            {/* Active Firewall Rule Switches & Dynamic Rate Limits */}
+            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-bold text-base flex items-center gap-2">
+                    <Sliders className="w-4 h-4 text-purple-500" />
+                    Layer 1 Active Firewall &amp; Rate-Limit Enforcement
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Configure real gateway protection rules enforced on incoming HTTP requests. Emergency Lockdown always takes precedence.
+                  </p>
+                </div>
                 <button
-                  type="submit"
-                  disabled={actionBusy === 'block-ip'}
-                  className="w-full py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                  type="button"
+                  disabled={actionBusy === 'save-firewall-config'}
+                  onClick={() => handleSaveSecurityConfig()}
+                  className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
                 >
-                  <Plus className="w-3.5 h-3.5" />
-                  Block IP Address
+                  {actionBusy === 'save-firewall-config' && (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  )}
+                  Save Firewall &amp; Rate-Limit Policy
                 </button>
-              </form>
+              </div>
 
-              <div className="space-y-2">
-                {blockedIps.filter((b) => b.is_active).length === 0 ? (
-                  <p className="text-xs text-slate-500">No IPs currently blocked.</p>
-                ) : (
-                  blockedIps
-                    .filter((b) => b.is_active)
-                    .map((b) => (
-                      <div
-                        key={b.id}
-                        className="flex items-center justify-between p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
-                      >
-                        <div>
-                          <div className="font-mono font-bold">{b.ip_address}</div>
-                          <div className="text-[11px] text-slate-500">{b.reason}</div>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={actionBusy === b.ip_address}
-                          onClick={() => handleUnblockIp(b.ip_address)}
-                          className="p-1.5 rounded-lg text-slate-500 hover:text-emerald-500 disabled:opacity-50"
-                          title="Unblock IP"
-                        >
-                          {actionBusy === b.ip_address ? (
-                            <Loader2 className="w-4 h-4 animate-spin" />
-                          ) : (
-                            <Trash2 className="w-4 h-4" />
-                          )}
-                        </button>
-                      </div>
-                    ))
-                )}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                <label className="flex items-center justify-between p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 cursor-pointer">
+                  <div>
+                    <div className="font-bold">Master Gateway Firewall</div>
+                    <div className="text-slate-500 text-[11px]">
+                      Enforces payload signature inspection, scanner blocking, and IP blocklist
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={securityConfig.firewall_enabled}
+                    onChange={(e) =>
+                      setSecurityConfig((prev) => ({ ...prev, firewall_enabled: e.target.checked }))
+                    }
+                    className="h-4 w-4 accent-purple-600"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 cursor-pointer">
+                  <div>
+                    <div className="font-bold">Intelligent IDS Correlation</div>
+                    <div className="text-slate-500 text-[11px]">
+                      Logs &amp; classifies attack alerts, credential stuffing bursts, and anomalies
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={securityConfig.ids_enabled}
+                    onChange={(e) =>
+                      setSecurityConfig((prev) => ({ ...prev, ids_enabled: e.target.checked }))
+                    }
+                    className="h-4 w-4 accent-purple-600"
+                  />
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                {(
+                  [
+                    { key: 'sqli', label: 'SQL Injection (SQLi)', desc: 'UNION/SELECT/boolean probe detection' },
+                    { key: 'xss', label: 'Cross-Site Scripting (XSS)', desc: 'Script tags & DOM event payloads' },
+                    { key: 'path_traversal', label: 'Path Traversal (LFI)', desc: '../ and /etc/passwd traversal guards' },
+                    { key: 'command_injection', label: 'Command Injection', desc: 'Shell pipe & subshell metacharacters' },
+                    { key: 'null_byte', label: 'Null Byte / CRLF', desc: 'Null byte & header injection blocking' },
+                    { key: 'scanner_block', label: 'Automated Scanner UA', desc: 'Block sqlmap, nikto, nuclei, nmap' },
+                    { key: 'rate_limiting', label: 'Dynamic Rate Limiting', desc: 'Per-IP sliding window throttling' },
+                  ] as Array<{ key: keyof FirewallRulesConfig; label: string; desc: string }>
+                ).map((rule) => (
+                  <label
+                    key={rule.key}
+                    className="flex items-start justify-between gap-2 p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 cursor-pointer"
+                  >
+                    <div>
+                      <div className="font-semibold">{rule.label}</div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">{rule.desc}</div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={securityConfig.firewall_rules[rule.key]}
+                      onChange={(e) =>
+                        setSecurityConfig((prev) => ({
+                          ...prev,
+                          firewall_rules: {
+                            ...prev.firewall_rules,
+                            [rule.key]: e.target.checked,
+                          },
+                        }))
+                      }
+                      className="h-4 w-4 mt-0.5 accent-purple-600"
+                    />
+                  </label>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+                <div>
+                  <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
+                    General API Rate Limit (requests / minute / IP)
+                  </label>
+                  <input
+                    type="number"
+                    min={10}
+                    max={1000}
+                    value={securityConfig.rate_limit_general}
+                    onChange={(e) =>
+                      setSecurityConfig((prev) => ({
+                        ...prev,
+                        rate_limit_general: Number(e.target.value) || 120,
+                      }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
+                    Sensitive Auth &amp; Admin Rate Limit (requests / minute / IP)
+                  </label>
+                  <input
+                    type="number"
+                    min={3}
+                    max={300}
+                    value={securityConfig.rate_limit_sensitive}
+                    onChange={(e) =>
+                      setSecurityConfig((prev) => ({
+                        ...prev,
+                        rate_limit_sensitive: Number(e.target.value) || 25,
+                      }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+                  />
+                </div>
               </div>
             </div>
 
-            <div className="lg:col-span-7 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6">
-              <h3 className="font-bold text-base mb-4">Recent Firewall Interceptions &amp; Probes</h3>
-              <div className="space-y-2.5 max-h-96 overflow-y-auto pr-1">
-                {firewallEvents.length === 0 ? (
-                  <p className="text-xs text-slate-500">No firewall telemetry logged yet.</p>
-                ) : (
-                  firewallEvents.map((fw) => (
-                    <div
-                      key={fw.id}
-                      className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
-                    >
-                      <div className="flex items-center justify-between mb-1">
-                        <span className="font-mono font-semibold">{fw.rule_triggered}</span>
-                        <span
-                          className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                            fw.action === 'allowed'
-                              ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                              : 'bg-red-500/10 text-red-600 dark:text-red-400'
-                          }`}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <div className="lg:col-span-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6">
+                <h3 className="font-bold text-base mb-4">Active IP Blocklist</h3>
+                <form onSubmit={handleAddBlockedIp} className="space-y-3 mb-5">
+                  <input
+                    type="text"
+                    required
+                    value={newBlockIp}
+                    onChange={(e) => setNewBlockIp(e.target.value)}
+                    placeholder="IPv4 or IPv6 address (e.g. 203.0.113.42)"
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-mono"
+                  />
+                  <input
+                    type="text"
+                    value={newBlockReason}
+                    onChange={(e) => setNewBlockReason(e.target.value)}
+                    placeholder="Reason for blocking"
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs"
+                  />
+                  <button
+                    type="submit"
+                    disabled={actionBusy === 'block-ip'}
+                    className="w-full py-2 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Block IP Address
+                  </button>
+                </form>
+
+                <div className="space-y-2">
+                  {blockedIps.filter((b) => b.is_active).length === 0 ? (
+                    <p className="text-xs text-slate-500">No IPs currently blocked.</p>
+                  ) : (
+                    blockedIps
+                      .filter((b) => b.is_active)
+                      .map((b) => (
+                        <div
+                          key={b.id}
+                          className="flex items-center justify-between p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
                         >
-                          {fw.action}
-                        </span>
+                          <div>
+                            <div className="font-mono font-bold">{b.ip_address}</div>
+                            <div className="text-[11px] text-slate-500">{b.reason}</div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={actionBusy === b.ip_address}
+                            onClick={() => handleUnblockIp(b.ip_address)}
+                            className="p-1.5 rounded-lg text-slate-500 hover:text-emerald-500 disabled:opacity-50"
+                            title="Unblock IP"
+                          >
+                            {actionBusy === b.ip_address ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <Trash2 className="w-4 h-4" />
+                            )}
+                          </button>
+                        </div>
+                      ))
+                  )}
+                </div>
+              </div>
+
+              <div className="lg:col-span-7 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6">
+                <h3 className="font-bold text-base mb-4">Recent Firewall Interceptions &amp; Probes</h3>
+                <div className="space-y-2.5 max-h-96 overflow-y-auto pr-1">
+                  {firewallEvents.length === 0 ? (
+                    <p className="text-xs text-slate-500">No firewall telemetry logged yet.</p>
+                  ) : (
+                    firewallEvents.map((fw) => (
+                      <div
+                        key={fw.id}
+                        className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
+                      >
+                        <div className="flex items-center justify-between mb-1">
+                          <span className="font-mono font-semibold">{fw.rule_triggered}</span>
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                              fw.action === 'allowed'
+                                ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                                : 'bg-red-500/10 text-red-600 dark:text-red-400'
+                            }`}
+                          >
+                            {fw.action}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          {fw.method} {fw.endpoint} &bull; IP: {fw.source_ip} &bull;{' '}
+                          {new Date(fw.created_at).toLocaleString()}
+                        </div>
                       </div>
-                      <div className="text-[11px] text-slate-500">
-                        {fw.method} {fw.endpoint} &bull; IP: {fw.source_ip} &bull;{' '}
-                        {new Date(fw.created_at).toLocaleString()}
-                      </div>
-                    </div>
-                  ))
-                )}
+                    ))
+                  )}
+                </div>
               </div>
             </div>
           </div>

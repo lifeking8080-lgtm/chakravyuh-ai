@@ -253,6 +253,9 @@ export function exportEncryptedVaultBackup(profile: UserProfile, items: VaultIte
     items: items.map((item) => ({
       label: item.label,
       item_type: item.item_type,
+      folder_id: item.folder_id || null,
+      category: item.category || null,
+      aad_version: item.aad_version || 1,
       ciphertext: item.ciphertext,
       iv: item.iv,
       salt: item.salt,

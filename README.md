@@ -1,8 +1,10 @@
-# Chakravyuh AI v2.2.1 — Multi-Layer Cyber Defense System (v2.2)
+# Chakravyuh AI v2.4.0 — Multi-Layer Cyber Defense System
 
-Chakravyuh AI is a React + TypeScript + Vite frontend with a Node.js + Express security API and Supabase Auth/PostgreSQL. The Data Vault encrypts content in the browser using PBKDF2-HMAC-SHA256 and AES-256-GCM. The risk engine is deterministic and explainable unless an optional backend AI provider is configured.
+Chakravyuh AI is a React + TypeScript + Vite frontend with a Node.js + Express security gateway API and Supabase Auth/PostgreSQL. The Personal Digital Vault encrypts records and uploaded documents in the browser using PBKDF2-HMAC-SHA256 (310,000 iterations) and AES-256-GCM with per-item AAD binding, folder organization, and mandatory owner re-authentication for secret reveal/copy and file decryption.
 
-For a step-by-step hosting checklist, see [`DEPLOYMENT_GUIDE.md`](./DEPLOYMENT_GUIDE.md).\n\n## 1. Requirements
+For a step-by-step hosting checklist, see [`DEPLOYMENT_GUIDE.md`](./DEPLOYMENT_GUIDE.md).
+
+## 1. Requirements
 
 - Node.js 20 or newer
 - npm
@@ -28,8 +30,9 @@ Run these files in Supabase Dashboard → SQL Editor, in this exact order:
 3. `supabase/migrations/003_functions_and_triggers.sql`
 4. `supabase/migrations/004_security_hardening.sql`
 5. `supabase/migrations/005_production_upgrades.sql`
+6. `supabase/migrations/006_vault_folders_and_monitoring.sql`
 
-Migrations 004 and 005 harden profile privilege escalation checks, restrict blocked IP visibility to admins, enforce backend-owned security telemetry, enable server-verified single-use WebAuthn challenges, and add persistent emergency lockdown state.
+Migrations 004–006 harden profile privilege escalation checks, restrict blocked IP visibility to admins, enforce backend-owned security telemetry, enable server-verified single-use WebAuthn challenges, add persistent emergency lockdown & configurable firewall/IDS rule state, add owner-only `vault_folders` + Vault category/AAD metadata, and add `api_traffic_logs` + enriched IDS incident metadata.
 
 ## 4. First administrator setup
 
@@ -99,10 +102,12 @@ The supplied `vercel.json` configures the Vite frontend and an Express API rewri
 - The blocked IP list is accessible only to approved administrators.
 - Login/firewall/IDS/security telemetry writes are backend-owned. A small set of vault UI events are labelled client-reported and are not independently verified.
 - Server-verified WebAuthn / Passkey authentication uses single-use challenges (`webauthn_challenges`) and Node.js `crypto.verify` ECDSA/RSA signature verification (`server/services/webauthnService.ts`). Admin biometric passkeys are strictly restricted to approved `role = 'admin'` accounts.
-- Vault content is encrypted in the browser with PBKDF2-HMAC-SHA256 (310,000 iterations) and AES-256-GCM. The vault passphrase is not sent to the backend. Losing it means the encrypted data cannot be recovered.
-- Firewall rate limiting and temporary lockout counters are in-memory. They reset on restart and are not shared across multiple instances. Use a single instance or a shared Redis store before horizontally scaling.
-- Failed login detection and IDS escalation are handled server-side through `/api/auth/login` and `/api/auth/admin-login`.
-- The AI risk engine uses Groq/OpenAI when configured (`GROQ_API_KEY` or `OPENAI_API_KEY`), with a deterministic explainable rule engine fallback. Browser sandboxing prevents scanning OS processes, Wi-Fi radios, or Bluetooth.
+- Vault content and uploaded documents (PDF, PPT/PPTX, DOC/DOCX, JPG, PNG, WebP, TXT, CSV, JSON) are encrypted in the browser with PBKDF2-HMAC-SHA256 (310,000 iterations) and AES-256-GCM. Secrets are hidden by default, allow Copy only after owner re-authentication (no plaintext secret download), and downloaded files use encrypted `.chakravyuh.enc.json` packages decryptable only by the verified owner.
+- Admin endpoints and RLS strictly exclude `vault_items` and `vault_folders`; administrators never read users' private Vault contents.
+- Real-Time Traffic Monitoring captures genuine incoming HTTP/API requests and measurable outgoing backend calls (Supabase DB, LLM providers, Resend) without fabricating traffic.
+- Layer 1 Firewall supports configurable per-rule toggles (SQLi, XSS, Path Traversal, Command Injection, Null-Byte, Automated Scanner UA, Rate Limiting), adjustable rate thresholds, IP blocklists, and Emergency Lockdown.
+- Layer 2 Intelligent IDS classifies events across 3 tiers (`Normal Activity`, `Suspicious Activity`, `Confirmed Incident`) and separates diagnostic controlled self-tests (`is_test_event: true`) from real incidents.
+- The AI Personal Assistant analyzes authorized account telemetry and static URL/phishing syntax (`/api/security/url-check`) using Groq/OpenAI when configured, with an explainable deterministic fallback separating Verified Facts, Suspicious Indicators, and Recommended Actions. Browser/cloud sandboxing prevents raw PCAP, Wi-Fi/Bluetooth scanning, and host OS process inspection.
 - Live Supabase/RLS and multi-account isolation checks require credentials for your own Supabase project.
 
 ## 9. Verification before production

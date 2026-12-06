@@ -9,7 +9,9 @@ export type RealtimeEventKind =
   | 'user_updated'
   | 'lockdown_updated'
   | 'blocked_ip_updated'
-  | 'ids_alert_resolved';
+  | 'ids_alert_resolved'
+  | 'traffic_event'
+  | 'security_config_updated';
 
 export interface RealtimeAdminEvent<T = Record<string, unknown>> {
   id: string;

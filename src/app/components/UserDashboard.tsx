@@ -5,7 +5,6 @@ import {
   Bot,
   Settings,
   LogOut,
-  Activity,
   RefreshCw,
   AlertTriangle,
   CheckCircle2,
@@ -16,6 +15,8 @@ import {
   Smartphone,
   Clock,
   Server,
+  LayoutDashboard,
+  Bell,
 } from 'lucide-react';
 import { supabase, apiRequest } from '@/lib/supabase';
 import { evaluateDeterministicRisk, parseDeviceInfo } from '@/lib/securityEngine';
@@ -28,6 +29,7 @@ import { AppLockModal } from './AppLockModal';
 import type {
   UserProfile,
   UserSettingsRecord,
+  VaultFolderRecord,
   VaultItemRecord,
   WebAuthnCredentialRecord,
   LoginHistoryRecord,
@@ -48,7 +50,25 @@ interface UserDashboardProps {
   onSignOut: () => Promise<void>;
 }
 
-type UserTab = 'overview' | 'layers' | 'vault' | 'assistant' | 'settings';
+type UserTab = 'dashboard' | 'vault' | 'security' | 'notifications' | 'settings';
+type SecuritySubTab = 'assistant' | 'layers';
+
+function explainUserAlertSimple(alertType: string): string {
+  switch (alertType) {
+    case 'IDS_NEW_DEVICE_SIGNIN':
+      return 'A sign-in came from a browser or device fingerprint that had not accessed your account before.';
+    case 'IDS_NEW_IP_SIGNIN':
+      return 'A sign-in originated from an IP address not seen in your previous sessions.';
+    case 'IDS_SUCCESS_AFTER_FAILURES':
+      return 'A successful login occurred shortly after multiple failed password attempts.';
+    case 'IDS_BRUTE_FORCE_ATTEMPT':
+      return 'Multiple failed password attempts targeted your account within a short time window.';
+    case 'IDS_INJECTION_PROBE_DETECTED':
+      return 'The Application Firewall blocked a request containing suspicious script or SQL syntax.';
+    default:
+      return 'Security telemetry flagged an access or authentication event that may need verification.';
+  }
+}
 
 export function UserDashboard({
   profile,
@@ -57,7 +77,10 @@ export function UserDashboard({
   onProfileUpdated,
   onSignOut,
 }: UserDashboardProps) {
-  const [activeTab, setActiveTab] = useState<UserTab>('overview');
+  const [activeTab, setActiveTab] = useState<UserTab>('dashboard');
+  const [securitySubTab, setSecuritySubTab] = useState<SecuritySubTab>('assistant');
+  const [notifFilter, setNotifFilter] = useState<'all' | 'open_alerts' | 'firewall' | 'logins'>('all');
+
   const [loading, setLoading] = useState(true);
   const [analyzingRisk, setAnalyzingRisk] = useState(false);
   const [lockReason, setLockReason] = useState<string | undefined>(undefined);
@@ -69,6 +92,7 @@ export function UserDashboard({
 
   const [settings, setSettings] = useState<UserSettingsRecord | null>(null);
   const [vaultItems, setVaultItems] = useState<VaultItemRecord[]>([]);
+  const [vaultFolders, setVaultFolders] = useState<VaultFolderRecord[]>([]);
   const [passkeys, setPasskeys] = useState<WebAuthnCredentialRecord[]>([]);
   const [loginHistory, setLoginHistory] = useState<LoginHistoryRecord[]>([]);
   const [sessions, setSessions] = useState<UserSessionRecord[]>([]);
@@ -112,6 +136,7 @@ export function UserDashboard({
     try {
       const [
         { data: vData },
+        { data: fData, error: fErr },
         { data: pkData },
         { data: lhData },
         { data: sessData },
@@ -125,6 +150,11 @@ export function UserDashboard({
           .select('*')
           .eq('user_id', profile.id)
           .order('created_at', { ascending: false }),
+        supabase
+          .from('vault_folders')
+          .select('*')
+          .eq('user_id', profile.id)
+          .order('name', { ascending: true }),
         supabase
           .from('webauthn_credentials')
           .select('*')
@@ -158,7 +188,7 @@ export function UserDashboard({
           .select('*')
           .eq('user_id', profile.id)
           .order('created_at', { ascending: false })
-          .limit(25),
+          .limit(30),
         supabase
           .from('user_settings')
           .select('*')
@@ -175,6 +205,7 @@ export function UserDashboard({
       const ev = (evData || []) as SecurityEventRecord[];
 
       setVaultItems(v);
+      setVaultFolders(!fErr && fData ? (fData as VaultFolderRecord[]) : []);
       setPasskeys(pk);
       setLoginHistory(lh);
       setSessions(sess);
@@ -260,7 +291,6 @@ export function UserDashboard({
     }
   };
 
-  // Unified real chronological Security Activity Timeline
   const timelineItems = useMemo(() => {
     const items: Array<{
       id: string;
@@ -301,7 +331,7 @@ export function UserDashboard({
         severity: al.severity,
       });
     }
-    for (const lh of loginHistory.slice(0, 10)) {
+    for (const lh of loginHistory.slice(0, 12)) {
       items.push({
         id: `lh-${lh.id}`,
         time: lh.created_at,
@@ -314,14 +344,17 @@ export function UserDashboard({
 
     return items
       .sort((a, b) => new Date(b.time).getTime() - new Date(a.time).getTime())
-      .slice(0, 25);
+      .slice(0, 35);
   }, [securityEvents, firewallEvents, idsAlerts, loginHistory]);
 
   const threatAlerts = useMemo(() => {
     const openIds = idsAlerts.filter((a) => !a.resolved);
     const blockedFw = firewallEvents.filter((f) => f.action !== 'allowed');
-    return { openIds, blockedFw };
-  }, [idsAlerts, firewallEvents]);
+    const failedLogins = loginHistory.filter((l) => !l.success);
+    return { openIds, blockedFw, failedLogins };
+  }, [idsAlerts, firewallEvents, loginHistory]);
+
+  const notificationCount = threatAlerts.openIds.length + threatAlerts.failedLogins.slice(0, 5).length;
 
   const riskBadgeColors: Record<RiskAssessment['riskLevel'], string> = {
     low: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30',
@@ -339,6 +372,11 @@ export function UserDashboard({
     sessions,
     vaultCount: vaultItems.length,
     passkeyCount: passkeys.length,
+  };
+
+  const openAiAssistant = () => {
+    setSecuritySubTab('assistant');
+    setActiveTab('security');
   };
 
   return (
@@ -382,6 +420,14 @@ export function UserDashboard({
             </span>
             <button
               type="button"
+              onClick={openAiAssistant}
+              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-xs font-medium"
+            >
+              <Bot className="w-3.5 h-3.5" />
+              AI Assistant
+            </button>
+            <button
+              type="button"
               onClick={() => {
                 setLockReason('Session manually locked.');
                 setIsLocked(true);
@@ -416,15 +462,16 @@ export function UserDashboard({
       </header>
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
-        <div className="flex flex-wrap gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
+        {/* Clean 5-Item Primary Navigation */}
+        <nav className="flex flex-wrap gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
           {(
             [
-              { id: 'overview', label: 'Security Intelligence', icon: Activity },
-              { id: 'layers', label: '4 Defense Layers', icon: Shield },
-              { id: 'vault', label: 'Zero-Knowledge Vault', icon: KeyRound },
-              { id: 'assistant', label: 'Personal AI Assistant', icon: Bot },
+              { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+              { id: 'vault', label: 'My Digital Vault', icon: KeyRound },
+              { id: 'security', label: 'Security', icon: Shield },
+              { id: 'notifications', label: 'Notifications', icon: Bell, badge: notificationCount },
               { id: 'settings', label: 'Settings', icon: Settings },
-            ] as const
+            ] as Array<{ id: UserTab; label: string; icon: typeof Shield; badge?: number }>
           ).map((tab) => {
             const Icon = tab.icon;
             return (
@@ -440,16 +487,28 @@ export function UserDashboard({
               >
                 <Icon className="w-4 h-4" />
                 {tab.label}
+                {typeof tab.badge === 'number' && tab.badge > 0 && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold ${
+                      activeTab === tab.id
+                        ? 'bg-white text-cyan-700'
+                        : 'bg-red-500/15 text-red-600 dark:text-red-300'
+                    }`}
+                  >
+                    {tab.badge}
+                  </span>
+                )}
               </button>
             );
           })}
-        </div>
+        </nav>
 
-        {activeTab === 'overview' && (
+        {/* 1. DASHBOARD */}
+        {activeTab === 'dashboard' && (
           <div className="space-y-6">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5">
-                <div className="text-xs text-slate-500 mb-1">AI Security Score</div>
+                <div className="text-xs text-slate-500 mb-1">Security Risk Score</div>
                 <div className="flex items-baseline justify-between">
                   <span className="text-2xl font-extrabold">{riskAssessment.riskScore}/100</span>
                   <span
@@ -462,28 +521,36 @@ export function UserDashboard({
                 </div>
                 <div className="text-[11px] text-slate-500 mt-2">
                   {riskAssessment.engineType === 'hybrid_llm_assisted'
-                    ? 'Groq / LLM + Rule Engine'
+                    ? 'Hybrid LLM + Rule Engine'
                     : 'Deterministic Rule Engine'}
                 </div>
               </div>
 
-              <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5">
-                <div className="text-xs text-slate-500 mb-1">AES-256-GCM Vault</div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('vault')}
+                className="text-left rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-purple-500/40 p-5 transition-colors"
+              >
+                <div className="text-xs text-slate-500 mb-1">My Digital Vault</div>
                 <div className="flex items-baseline justify-between">
                   <span className="text-2xl font-extrabold">{vaultItems.length}</span>
                   <span className="text-xs font-medium text-purple-600 dark:text-purple-400">
-                    Encrypted Items
+                    {vaultFolders.length} Folder(s)
                   </span>
                 </div>
                 <div className="text-[11px] text-slate-500 mt-2">
                   {profile.vault_verifier_ciphertext
-                    ? 'Master key verifier active'
-                    : 'Vault not yet initialized'}
+                    ? 'AES-256-GCM Master Key Active'
+                    : 'Initialize Vault Passphrase ->'}
                 </div>
-              </div>
+              </button>
 
-              <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5">
-                <div className="text-xs text-slate-500 mb-1">Smart Threat Alert Center</div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('notifications')}
+                className="text-left rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-cyan-500/40 p-5 transition-colors"
+              >
+                <div className="text-xs text-slate-500 mb-1">Alerts &amp; Notifications</div>
                 <div className="flex items-baseline justify-between">
                   <span className="text-2xl font-extrabold">{threatAlerts.openIds.length}</span>
                   <span className="text-xs font-medium text-blue-600 dark:text-blue-400">
@@ -493,7 +560,7 @@ export function UserDashboard({
                 <div className="text-[11px] text-slate-500 mt-2">
                   {idsAlerts.length} total IDS alert(s) logged
                 </div>
-              </div>
+              </button>
 
               <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5">
                 <div className="text-xs text-slate-500 mb-1">Authentication Hardening</div>
@@ -510,10 +577,10 @@ export function UserDashboard({
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              {/* AI Risk & Export */}
+              {/* AI Posture & Reports */}
               <div className="lg:col-span-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6">
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-                  <h3 className="font-bold text-base">AI Posture &amp; Security Reports</h3>
+                  <h3 className="font-bold text-base">AI Security Posture &amp; Reports</h3>
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
@@ -547,7 +614,7 @@ export function UserDashboard({
                   {riskAssessment.summary}
                 </p>
 
-                <div className="space-y-2">
+                <div className="space-y-2 mb-4">
                   {riskAssessment.recommendations.map((rec, idx) => (
                     <div
                       key={idx}
@@ -558,11 +625,29 @@ export function UserDashboard({
                     </div>
                   ))}
                 </div>
+
+                <button
+                  type="button"
+                  onClick={openAiAssistant}
+                  className="w-full py-2.5 rounded-xl bg-emerald-600/10 hover:bg-emerald-600/20 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-xs font-semibold inline-flex items-center justify-center gap-2"
+                >
+                  <Bot className="w-4 h-4" />
+                  Ask Personal AI Security Assistant (URLs, Alerts, Posture)
+                </button>
               </div>
 
-              {/* Smart Threat Alert Center */}
+              {/* Recent Threat Alerts Preview */}
               <div className="lg:col-span-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6">
-                <h3 className="font-bold text-base mb-4">Smart Threat Alert Center</h3>
+                <div className="flex items-center justify-between mb-4">
+                  <h3 className="font-bold text-base">Recent Security Alerts</h3>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('notifications')}
+                    className="text-xs text-cyan-600 dark:text-cyan-400 hover:underline"
+                  >
+                    Open Notifications &rarr;
+                  </button>
+                </div>
                 <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
                   {threatAlerts.openIds.length === 0 && threatAlerts.blockedFw.length === 0 ? (
                     <div className="p-5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-500 flex items-center gap-2.5">
@@ -573,7 +658,7 @@ export function UserDashboard({
                     </div>
                   ) : (
                     <>
-                      {threatAlerts.openIds.map((al) => (
+                      {threatAlerts.openIds.slice(0, 5).map((al) => (
                         <div
                           key={al.id}
                           className="p-3 rounded-xl bg-red-500/5 border border-red-500/25 text-xs"
@@ -590,7 +675,7 @@ export function UserDashboard({
                           <p className="text-slate-600 dark:text-slate-300">{al.description}</p>
                         </div>
                       ))}
-                      {threatAlerts.blockedFw.slice(0, 6).map((fw) => (
+                      {threatAlerts.blockedFw.slice(0, 4).map((fw) => (
                         <div
                           key={fw.id}
                           className="p-3 rounded-xl bg-amber-500/5 border border-amber-500/25 text-xs"
@@ -624,7 +709,7 @@ export function UserDashboard({
                       No security activity events have been recorded yet. Real authentication, firewall, and vault actions will appear here.
                     </div>
                   ) : (
-                    timelineItems.map((item) => (
+                    timelineItems.slice(0, 12).map((item) => (
                       <div
                         key={item.id}
                         className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
@@ -645,13 +730,13 @@ export function UserDashboard({
                 </div>
               </div>
 
-              {/* Device Intelligence & Real-Time System Health */}
+              {/* Device Intelligence & System Health */}
               <div className="lg:col-span-6 space-y-6">
                 <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6">
                   <div className="flex items-center justify-between mb-3">
                     <h3 className="font-bold text-base flex items-center gap-2">
                       <Smartphone className="w-4 h-4 text-cyan-500" />
-                      Device &amp; Session Intelligence
+                      Active Devices &amp; Sessions
                     </h3>
                     <button
                       type="button"
@@ -701,7 +786,7 @@ export function UserDashboard({
                   <div className="flex items-center justify-between mb-3">
                     <h3 className="font-bold text-base flex items-center gap-2">
                       <Server className="w-4 h-4 text-emerald-500" />
-                      Real-Time System Health Monitor
+                      Gateway &amp; Protection Health
                     </h3>
                     <button
                       type="button"
@@ -720,15 +805,19 @@ export function UserDashboard({
                       </div>
                     </div>
                     <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                      <div className="text-slate-400">PostgreSQL RLS</div>
+                      <div className="text-slate-400">Database &amp; RLS</div>
                       <div className="font-semibold mt-0.5">
-                        {healthStatus?.supabaseConfigured ? 'Verified Connected' : 'Unconfigured'}
+                        {healthStatus?.supabaseConnected
+                          ? `Connected (${healthStatus.supabaseDbLatencyMs ?? 0}ms)`
+                          : healthStatus?.supabaseConfigured
+                          ? 'Configured'
+                          : 'Unconfigured'}
                       </div>
                     </div>
                     <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                      <div className="text-slate-400">AI Engine</div>
+                      <div className="text-slate-400">Firewall &amp; IDS</div>
                       <div className="font-semibold mt-0.5">
-                        {healthStatus?.groqConfigured ? 'Groq LLM Active' : 'Deterministic Engine'}
+                        FW {healthStatus?.firewallEnabled !== false ? 'ON' : 'OFF'} &bull; IDS {healthStatus?.idsEnabled !== false ? 'ON' : 'OFF'}
                       </div>
                     </div>
                     <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
@@ -748,42 +837,233 @@ export function UserDashboard({
           </div>
         )}
 
-        {activeTab === 'layers' && (
-          <SecurityLayers
-            profile={profile}
-            firewallEvents={firewallEvents}
-            idsAlerts={idsAlerts}
-            riskAssessment={riskAssessment}
-            vaultCount={vaultItems.length}
-            onRefreshTelemetry={loadAllTelemetry}
-            onRunRiskAnalysis={handleRunRiskAnalysis}
-            analyzingRisk={analyzingRisk}
-          />
-        )}
-
+        {/* 2. MY DIGITAL VAULT */}
         {activeTab === 'vault' && (
           <DataVault
             profile={profile}
             items={vaultItems}
+            folders={vaultFolders}
+            passkeyCount={passkeys.length}
             onRefreshVault={loadAllTelemetry}
             onProfileUpdated={onProfileUpdated}
           />
         )}
 
-        {activeTab === 'assistant' && (
-          <SecurityAssistant
-            profile={profile}
-            settings={settings}
-            risk={riskAssessment}
-            loginHistory={loginHistory}
-            idsAlerts={idsAlerts}
-            firewallEvents={firewallEvents}
-            sessions={sessions}
-            vaultCount={vaultItems.length}
-            passkeyCount={passkeys.length}
-          />
+        {/* 3. SECURITY (AI Assistant + Defense Layers + URL Checker) */}
+        {activeTab === 'security' && (
+          <div className="space-y-5">
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => setSecuritySubTab('assistant')}
+                className={`px-4 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-2 border ${
+                  securitySubTab === 'assistant'
+                    ? 'bg-emerald-600 text-white border-emerald-600'
+                    : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <Bot className="w-4 h-4" />
+                Personal AI Security Assistant
+              </button>
+              <button
+                type="button"
+                onClick={() => setSecuritySubTab('layers')}
+                className={`px-4 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-2 border ${
+                  securitySubTab === 'layers'
+                    ? 'bg-cyan-600 text-white border-cyan-600'
+                    : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <Shield className="w-4 h-4" />
+                4 Defense Layers &amp; URL Inspector
+              </button>
+            </div>
+
+            {securitySubTab === 'assistant' ? (
+              <SecurityAssistant
+                profile={profile}
+                settings={settings}
+                risk={riskAssessment}
+                loginHistory={loginHistory}
+                idsAlerts={idsAlerts}
+                firewallEvents={firewallEvents}
+                sessions={sessions}
+                vaultCount={vaultItems.length}
+                passkeyCount={passkeys.length}
+              />
+            ) : (
+              <SecurityLayers
+                profile={profile}
+                firewallEvents={firewallEvents}
+                idsAlerts={idsAlerts}
+                riskAssessment={riskAssessment}
+                vaultCount={vaultItems.length}
+                onRefreshTelemetry={loadAllTelemetry}
+                onRunRiskAnalysis={handleRunRiskAnalysis}
+                analyzingRisk={analyzingRisk}
+              />
+            )}
+          </div>
         )}
 
+        {/* 4. NOTIFICATIONS */}
+        {activeTab === 'notifications' && (
+          <div className="space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-bold">Security Notifications &amp; Activity Feed</h2>
+                <p className="text-xs text-slate-500">
+                  Real security alerts, blocked firewall attempts, login notifications, and Vault audit events for @{profile.username}.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    { id: 'all', label: `All Events (${timelineItems.length})` },
+                    { id: 'open_alerts', label: `Open IDS Alerts (${threatAlerts.openIds.length})` },
+                    { id: 'firewall', label: `Firewall Blocks (${threatAlerts.blockedFw.length})` },
+                    { id: 'logins', label: `Failed Logins (${threatAlerts.failedLogins.length})` },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setNotifFilter(f.id)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-medium border ${
+                      notifFilter === f.id
+                        ? 'bg-cyan-600 text-white border-cyan-600'
+                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {notifFilter === 'open_alerts' && (
+              <div className="space-y-3">
+                {threatAlerts.openIds.length === 0 ? (
+                  <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs text-slate-500 flex items-center gap-2">
+                    <CheckCircle2 className="w-5 h-5 text-emerald-500" />
+                    No unresolved IDS alerts exist on your account.
+                  </div>
+                ) : (
+                  threatAlerts.openIds.map((al) => (
+                    <div key={al.id} className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-red-500/30 space-y-2 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-red-600 dark:text-red-400 flex items-center gap-1.5">
+                          <AlertTriangle className="w-4 h-4" />
+                          {al.alert_type}
+                        </span>
+                        <span className="text-[11px] text-slate-400">{new Date(al.created_at).toLocaleString()}</span>
+                      </div>
+                      <p className="text-slate-700 dark:text-slate-200">{al.description}</p>
+                      <p className="text-slate-500">
+                        <strong>Plain-language meaning:</strong> {explainUserAlertSimple(al.alert_type)}
+                      </p>
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={openAiAssistant}
+                          className="px-2.5 py-1 rounded-lg bg-emerald-600/10 text-emerald-700 dark:text-emerald-300 font-semibold"
+                        >
+                          Ask AI Assistant About This
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('settings')}
+                          className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 font-semibold"
+                        >
+                          Review Active Sessions
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
+            {notifFilter === 'firewall' && (
+              <div className="space-y-2.5">
+                {threatAlerts.blockedFw.length === 0 ? (
+                  <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs text-slate-500">
+                    No blocked or throttled firewall events recorded for your account.
+                  </div>
+                ) : (
+                  threatAlerts.blockedFw.map((fw) => (
+                    <div key={fw.id} className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-amber-500/30 text-xs">
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="font-mono font-bold text-amber-700 dark:text-amber-300">{fw.rule_triggered}</span>
+                        <span className="text-[11px] text-slate-400">{new Date(fw.created_at).toLocaleString()}</span>
+                      </div>
+                      <p className="text-slate-600 dark:text-slate-300">
+                        {fw.action.toUpperCase()} {fw.method} {fw.endpoint} &bull; IP: {fw.source_ip}
+                      </p>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
+            {notifFilter === 'logins' && (
+              <div className="space-y-2.5">
+                {threatAlerts.failedLogins.length === 0 ? (
+                  <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs text-slate-500">
+                    No failed login attempts recorded for your account.
+                  </div>
+                ) : (
+                  threatAlerts.failedLogins.map((lh) => (
+                    <div key={lh.id} className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-red-500/30 text-xs">
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="font-bold text-red-600 dark:text-red-400">
+                          Failed Sign-In ({lh.auth_method})
+                        </span>
+                        <span className="text-[11px] text-slate-400">{new Date(lh.created_at).toLocaleString()}</span>
+                      </div>
+                      <p className="text-slate-600 dark:text-slate-300">
+                        IP: {lh.ip_address || 'unknown'} &bull; {parseDeviceInfo(lh.user_agent).summary}
+                        {lh.failure_reason ? ` • Reason: ${lh.failure_reason}` : ''}
+                      </p>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
+            {notifFilter === 'all' && (
+              <div className="space-y-2.5">
+                {timelineItems.length === 0 ? (
+                  <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs text-slate-500">
+                    No notifications or telemetry events recorded yet.
+                  </div>
+                ) : (
+                  timelineItems.map((item) => (
+                    <div
+                      key={item.id}
+                      className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <span className="font-bold">{item.title}</span>
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] uppercase px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono">
+                            {item.category}
+                          </span>
+                          <span className="text-[11px] text-slate-400">
+                            {new Date(item.time).toLocaleString()}
+                          </span>
+                        </div>
+                      </div>
+                      <p className="text-slate-600 dark:text-slate-300">{item.detail}</p>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 5. SETTINGS */}
         {activeTab === 'settings' && (
           <AccountSettings
             profile={profile}

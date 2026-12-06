@@ -1,4 +1,4 @@
-import { supabase, apiRequest } from './supabase';
+import { apiRequest } from './supabase';
 import type {
   UserProfile,
   LoginHistoryRecord,
@@ -7,6 +7,7 @@ import type {
   UserSessionRecord,
   RiskAssessment,
   RiskFactor,
+  UrlSafetyAnalysis,
 } from './types';
 
 const CLIENT_FW_PATTERNS = [
@@ -41,6 +42,108 @@ export function inspectClientInput(input: string) {
   return { blocked: false, rule: 'FW_CLEAN_TRAFFIC_VERIFIED', severity: 'low' as const };
 }
 
+export function extractFirstUrlClient(text: string): string | null {
+  const match = text.match(/https?:\/\/[^\s<>"')]+/i);
+  if (match) return match[0];
+  const bare = text.match(/\b([a-z0-9-]+\.)+[a-z]{2,12}(\/[^\s<>"')]*)?/i);
+  if (bare && !bare[0].includes('@')) {
+    return `https://${bare[0]}`;
+  }
+  return null;
+}
+
+const SUSPICIOUS_TLDS = new Set([
+  'tk', 'ml', 'ga', 'cf', 'gq', 'top', 'xyz', 'zip', 'mov', 'click', 'work', 'support', 'rest', 'country',
+]);
+const URL_SHORTENERS = new Set([
+  'bit.ly', 'tinyurl.com', 't.co', 'goo.gl', 'ow.ly', 'is.gd', 'cutt.ly', 'rb.gy', 'shorturl.at',
+]);
+
+export function analyzeUrlSafetyClient(rawUrl: string): UrlSafetyAnalysis | null {
+  let candidate = rawUrl.trim();
+  if (!candidate) return null;
+  if (!/^https?:\/\//i.test(candidate)) {
+    candidate = `https://${candidate}`;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return null;
+  }
+
+  const verifiedFacts: string[] = [];
+  const suspiciousIndicators: string[] = [];
+  const recommendations: string[] = [];
+  const hostname = parsed.hostname.toLowerCase();
+  const protocol = parsed.protocol.toLowerCase();
+  const tld = hostname.split('.').pop() || '';
+  const dotCount = (hostname.match(/\./g) || []).length;
+
+  verifiedFacts.push(`Protocol: ${protocol.replace(':', '').toUpperCase()}`);
+  verifiedFacts.push(`Host: ${hostname}${parsed.port ? ` (port ${parsed.port})` : ''}`);
+  if (parsed.pathname && parsed.pathname !== '/') {
+    verifiedFacts.push(`Path: ${parsed.pathname.slice(0, 80)}`);
+  }
+
+  if (protocol === 'http:') {
+    suspiciousIndicators.push('Unencrypted HTTP transport (credentials or downloads can be intercepted).');
+  }
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(hostname) || hostname.startsWith('[')) {
+    suspiciousIndicators.push('Uses a raw IP address instead of a verifiable domain name.');
+  }
+  if (hostname.includes('xn--')) {
+    suspiciousIndicators.push('Contains Punycode (xn--) domain label that can disguise homograph lookalikes.');
+  }
+  if (parsed.username || parsed.password || candidate.includes('@')) {
+    suspiciousIndicators.push('Contains "@" userinfo syntax designed to hide the real target domain.');
+  }
+  if (dotCount >= 4) {
+    suspiciousIndicators.push(`Deeply nested subdomain (${dotCount} dots) mimicking another domain.`);
+  }
+  if (SUSPICIOUS_TLDS.has(tld)) {
+    suspiciousIndicators.push(`Uses high-abuse TLD (.${tld}).`);
+  }
+  if (URL_SHORTENERS.has(hostname)) {
+    suspiciousIndicators.push(`Uses URL shortener (${hostname}), obscuring final destination.`);
+  }
+  if (/\.(pdf|docx?|xlsx?|pptx?|png|jpg|jpeg)\.(exe|scr|bat|cmd|ps1|vbs|js|msi|lnk|apk)(\?|#|$)/i.test(parsed.pathname)) {
+    suspiciousIndicators.push('Path uses a disguised double extension (e.g. .pdf.exe).');
+  } else if (/\.(exe|scr|bat|cmd|ps1|vbs|js|msi|apk|iso|lnk|hta|dll|jar)(\?|#|$)/i.test(parsed.pathname)) {
+    suspiciousIndicators.push('Path points directly to an executable, script, or installer.');
+  }
+  if (/(login|verify|secure-?update|account-?suspend|webscr|banking|kyc|confirm-?otp|wallet-?connect|reset-?password)/i.test(`${hostname}${parsed.pathname}${parsed.search}`)) {
+    suspiciousIndicators.push('Contains urgent credential/verification lure keywords.');
+  }
+
+  const riskLevel: UrlSafetyAnalysis['riskLevel'] =
+    suspiciousIndicators.length >= 3 || parsed.username !== '' || hostname.includes('xn--')
+      ? 'high'
+      : suspiciousIndicators.length >= 1
+      ? 'medium'
+      : 'low';
+
+  if (riskLevel === 'high') {
+    recommendations.push('Do not sign in, submit OTPs, or download files from this link.');
+    recommendations.push('Visit the official organization site directly via a saved bookmark.');
+  } else if (riskLevel === 'medium') {
+    recommendations.push('Verify the root domain carefully before trusting the page.');
+  } else {
+    recommendations.push('Static syntax looks clean, though live page inspection is not performed.');
+  }
+
+  return {
+    normalizedUrl: parsed.toString(),
+    hostname,
+    protocol,
+    riskLevel,
+    verifiedFacts,
+    suspiciousIndicators,
+    recommendations,
+  };
+}
+
 export async function logSecurityEvent(params: {
   userId: string;
   layer: 'firewall' | 'ids' | 'encryption' | 'ai_intelligence' | 'auth' | 'vault';
@@ -54,7 +157,15 @@ export async function logSecurityEvent(params: {
     ![
       'VAULT_MASTER_KEY_INITIALIZED',
       'VAULT_ITEM_ENCRYPTED',
+      'VAULT_ITEM_UPDATED',
       'VAULT_ITEM_DELETED',
+      'VAULT_FOLDER_CREATED',
+      'VAULT_FOLDER_RENAMED',
+      'VAULT_FOLDER_DELETED',
+      'VAULT_SECRET_REVEALED',
+      'VAULT_SECRET_COPIED',
+      'VAULT_ENCRYPTED_FILE_DOWNLOADED',
+      'VAULT_FILE_DECRYPTED',
       'PASSWORD_CHANGED',
       'APP_LOCK_PIN_UPDATED',
       'RECOVERY_CODES_GENERATED',
@@ -142,7 +253,7 @@ export function evaluateDeterministicRisk(params: {
       points: pts,
       detail: 'Layer 2 IDS recorded anomalous sign-in or access activity requiring review.',
     });
-    recommendations.push('Inspect open IDS alerts under Security Layers and sign out unfamiliar sessions.');
+    recommendations.push('Inspect open IDS alerts under Notifications / Security and sign out unfamiliar sessions.');
   }
 
   if (blockedFw24h > 0) {
@@ -164,9 +275,19 @@ export function evaluateDeterministicRisk(params: {
       points: 10,
       detail: 'Enabling App Lock prevents unauthorized viewing if you step away from an open tab.',
     });
-    recommendations.push('Enable App Lock with a 4–8 digit PIN in Account Settings.');
+    recommendations.push('Enable App Lock with a 4–8 digit PIN in Settings.');
   }
 
+  if (!params.profile.webauthn_enabled || params.passkeyCount === 0) {
+    score += 10;
+    factors.push({
+      code: 'PASSKEY_NOT_ENROLLED',
+      label: 'WebAuthn / Passkey not enrolled',
+      points: 10,
+      detail: 'Hardware-backed passkeys strengthen verification against credential phishing.',
+    });
+    recommendations.push('Enroll a WebAuthn Passkey in Settings if your device supports biometrics.');
+  }
 
   if (activeSessions > 3) {
     score += 8;
@@ -176,11 +297,11 @@ export function evaluateDeterministicRisk(params: {
       points: 8,
       detail: 'Keeping unused sessions open increases attack surface.',
     });
-    recommendations.push('Revoke inactive sessions in Account Settings -> Active Sessions.');
+    recommendations.push('Revoke inactive sessions in Settings -> Active Sessions.');
   }
 
   if (!params.profile.vault_verifier_ciphertext) {
-    recommendations.push('Set up your Zero-Knowledge AES-256-GCM Vault passphrase in the Data Vault.');
+    recommendations.push('Set up your Zero-Knowledge AES-256-GCM Vault passphrase in My Digital Vault.');
   }
 
   if (recommendations.length === 0) {
@@ -221,74 +342,86 @@ export function generateAssistantReply(
   }
 ): string {
   const q = question.toLowerCase();
+  const url = extractFirstUrlClient(question);
+  if (url) {
+    const analysis = analyzeUrlSafetyClient(url);
+    if (analysis) {
+      return (
+        `Static URL Risk Assessment: ${analysis.riskLevel.toUpperCase()} (${analysis.hostname})\n` +
+        `Verified Facts: ${analysis.verifiedFacts.join('; ')}. (Static URL syntax check only; remote page not fetched.)\n` +
+        `Suspicious Indicators: ${analysis.suspiciousIndicators.length > 0 ? analysis.suspiciousIndicators.join(' ') : 'None found in URL syntax.'}\n` +
+        `Recommended Actions: ${analysis.recommendations.join(' ')}`
+      );
+    }
+  }
 
   if (/(wifi|wi-fi|bluetooth|nearby|router|scan my device|processes|antivirus|os scan)/.test(q)) {
     return (
-      'Boundary Notice: As a web application running inside your browser sandbox, Chakravyuh AI cannot scan nearby Wi-Fi networks, monitor Bluetooth traffic, or inspect host operating system processes (those require a native desktop/mobile agent with OS-level permissions). ' +
-      `However, I can audit your Chakravyuh account telemetry: your current account risk level is ${context.risk.riskLevel.toUpperCase()} (${context.risk.riskScore}/100) with ${context.sessions.filter((s) => s.is_active).length} active session(s).`
+      `Verified Facts: Browser sandboxing prevents Chakravyuh AI from scanning nearby Wi-Fi networks, Bluetooth radios, or host OS processes. Account Risk Score: ${context.risk.riskScore}/100 (${context.risk.riskLevel.toUpperCase()}) across ${context.sessions.filter((s) => s.is_active).length} active session(s).\n` +
+      `Suspicious Indicators: ${context.risk.factors[0]?.label || 'None detected in monitored account telemetry.'}\n` +
+      `Recommended Actions: ${context.risk.recommendations[0] || 'Continue periodic session reviews.'}`
+    );
+  }
+
+  if (/(phishing|unsafe file|malware|attachment|\.exe|\.scr|macro)/.test(q)) {
+    return (
+      `Verified Facts: Chakravyuh Vault validates file MIME types and extensions before AES-256-GCM encryption, and does not run local OS antivirus scans.\n` +
+      `Suspicious Indicators: Treat disguised double extensions (.pdf.exe), unexpected scripts (.exe/.bat/.ps1), macro attachments, and urgent OTP/reset links as high risk.\n` +
+      `Recommended Actions: Paste any suspicious URL here for static inspection and keep WebAuthn Passkey + App Lock active.`
     );
   }
 
   if (/(status|posture|score|risk|health|overview|how am i)/.test(q)) {
     const topFactor = context.risk.factors[0]?.label || 'No active risk factors detected';
     return (
-      `Security Status for @${context.profile.username}: Risk Level is ${context.risk.riskLevel.toUpperCase()} (${context.risk.riskScore}/100, computed by ${context.risk.engineType === 'hybrid_llm_assisted' ? 'Hybrid LLM + Rule Engine' : 'Explainable Rule Engine'}). ` +
-      `Primary finding: ${topFactor}. ` +
-      `Vault status: ${context.vaultCount} AES-256-GCM encrypted item(s); App Lock is ${context.profile.app_lock_enabled ? 'ENABLED' : 'DISABLED'}; Enrolled Passkeys: ${context.passkeyCount}.`
+      `Verified Facts: @${context.profile.username} Risk Level is ${context.risk.riskLevel.toUpperCase()} (${context.risk.riskScore}/100). Vault: ${context.vaultCount} encrypted item(s); App Lock: ${context.profile.app_lock_enabled ? 'ENABLED' : 'DISABLED'}; Passkeys: ${context.passkeyCount}.\n` +
+      `Suspicious Indicators: ${topFactor}.\n` +
+      `Recommended Actions: ${context.risk.recommendations.slice(0, 2).join(' ')}`
     );
   }
 
   if (/(login|sign in|signin|session|device|history)/.test(q)) {
     const recent = context.loginHistory.slice(0, 3);
     const activeCount = context.sessions.filter((s) => s.is_active).length;
-    if (recent.length === 0) {
-      return `You currently have ${activeCount} active session(s), and no prior login records are logged yet.`;
-    }
-    const lines = recent.map(
-      (l) =>
-        `• ${new Date(l.created_at).toLocaleString()} — ${l.success ? 'Success' : 'Failed'} (${l.auth_method}, IP: ${l.ip_address || 'unknown'})`
+    const recentText =
+      recent.length === 0
+        ? 'No recorded login entries yet.'
+        : recent
+            .map((l) => `${new Date(l.created_at).toLocaleString()} (${l.success ? 'Success' : 'Failed'} via ${l.auth_method}, IP ${l.ip_address || 'unknown'})`)
+            .join('; ');
+    const failedCount = context.loginHistory.filter((l) => !l.success).length;
+    return (
+      `Verified Facts: ${activeCount} active session(s). Recent logins: ${recentText}\n` +
+      `Suspicious Indicators: ${failedCount > 0 ? `${failedCount} failed login attempt(s) found in history.` : 'No failed login spikes detected.'}\n` +
+      `Recommended Actions: Revoke unfamiliar sessions in Settings -> Trusted Devices.`
     );
-    return `You have ${activeCount} active session(s). Most recent login events:\n${lines.join('\n')}`;
   }
 
   if (/(alert|ids|intrusion|threat|attack|firewall|block)/.test(q)) {
     const openAlerts = context.idsAlerts.filter((a) => !a.resolved);
     const blockedFw = context.firewallEvents.filter((f) => f.action !== 'allowed');
-    if (openAlerts.length === 0 && blockedFw.length === 0) {
-      return 'Good news: You have 0 unresolved IDS alerts and 0 blocked Firewall events on your account.';
-    }
-    const alertSummary = openAlerts
-      .slice(0, 3)
-      .map((a) => `• [${a.severity.toUpperCase()}] ${a.alert_type}: ${a.description}`)
-      .join('\n');
     return (
-      `You have ${openAlerts.length} open IDS alert(s) and ${blockedFw.length} Firewall interception(s).
-` +
-      (alertSummary || 'All IDS alerts are currently resolved.')
-    );
-  }
-
-  if (/(recommend|improve|fix|harden|advice|tip|what should i do)/.test(q)) {
-    return (
-      `Top security recommendations for @${context.profile.username}:
-` +
-      context.risk.recommendations.map((r, i) => `${i + 1}. ${r}`).join('\n')
+      `Verified Facts: ${openAlerts.length} open IDS alert(s) and ${blockedFw.length} Firewall interception(s) recorded.\n` +
+      `Suspicious Indicators: ${
+        openAlerts.length > 0
+          ? openAlerts.slice(0, 3).map((a) => `[${a.severity.toUpperCase()}] ${a.alert_type}: ${a.description}`).join(' | ')
+          : 'No open IDS alerts.'
+      }\n` +
+      `Recommended Actions: Check Notifications & Security tabs to review details and revoke unrecognized sessions.`
     );
   }
 
   if (/(vault|encrypt|aes|key|password|pin|passkey|biometric)/.test(q)) {
     return (
-      `Your Data Vault stores ${context.vaultCount} item(s) encrypted client-side with AES-256-GCM using a key derived via PBKDF2-HMAC-SHA256 (310,000 iterations) from your Vault Passphrase. ` +
-      `Administrators have zero access to your vault rows (enforced by PostgreSQL RLS) and never receive your passphrase or keys. ` +
-      `App Lock PIN is ${context.profile.app_lock_enabled ? 'active' : 'off'}, and ${context.passkeyCount} server-verified WebAuthn passkey(s) are enrolled.`
+      `Verified Facts: ${context.vaultCount} item(s) encrypted client-side with AES-256-GCM (PBKDF2-SHA256 310,000 iterations). App Lock: ${context.profile.app_lock_enabled ? 'active' : 'off'}. Passkeys: ${context.passkeyCount}.\n` +
+      `Suspicious Indicators: ${!context.profile.app_lock_enabled ? 'App Lock PIN is currently disabled.' : 'None detected.'}\n` +
+      `Recommended Actions: Keep sensitive values masked and authenticate before revealing or copying secrets.`
     );
   }
 
   return (
-    `Here is your live security summary for @${context.profile.username}: ` +
-    `Risk Score ${context.risk.riskScore}/100 (${context.risk.riskLevel.toUpperCase()}), ` +
-    `${context.idsAlerts.filter((a) => !a.resolved).length} open IDS alert(s), ` +
-    `${context.loginHistory.length} recorded login event(s), and ${context.vaultCount} encrypted vault item(s). ` +
-    `Ask me about your "security status", "recent logins", "IDS alerts", "vault encryption", or "recommendations".`
+    `Verified Facts: Risk Score ${context.risk.riskScore}/100 (${context.risk.riskLevel.toUpperCase()}), ${context.idsAlerts.filter((a) => !a.resolved).length} open alert(s), ${context.loginHistory.length} login event(s), ${context.vaultCount} Vault item(s).\n` +
+    `Suspicious Indicators: ${context.risk.factors.length > 0 ? context.risk.factors.map((f) => f.label).join('; ') : 'None currently active.'}\n` +
+    `Recommended Actions: ${context.risk.recommendations[0] || 'Ask about suspicious URLs, alerts, logins, or vault encryption.'}`
   );
 }

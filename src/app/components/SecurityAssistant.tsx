@@ -1,5 +1,16 @@
-import { useState } from 'react';
-import { Bot, Send, Mic, MicOff, Volume2, VolumeX, Sparkles, Loader2, Trash2 } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  Bot,
+  Send,
+  Mic,
+  MicOff,
+  Volume2,
+  VolumeX,
+  Sparkles,
+  Loader2,
+  Trash2,
+  ShieldCheck,
+} from 'lucide-react';
 import { apiRequest } from '@/lib/supabase';
 import { generateAssistantReply } from '@/lib/securityEngine';
 import type {
@@ -32,6 +43,33 @@ interface ChatMessage {
   engineLabel?: string;
 }
 
+function FormattedAssistantMessage({ text }: { text: string }) {
+  const lines = text.split('\n').filter((l) => l.trim().length > 0);
+  return (
+    <div className="space-y-1.5">
+      {lines.map((line, idx) => {
+        const match = line.match(/^(Verified Facts|Suspicious Indicators|Recommended Actions|Static URL Risk Assessment):\s*(.*)$/i);
+        if (match) {
+          const heading = match[1];
+          const body = match[2];
+          const badgeColor = /Suspicious/i.test(heading)
+            ? 'text-amber-600 dark:text-amber-300'
+            : /Recommended/i.test(heading)
+            ? 'text-emerald-600 dark:text-emerald-300'
+            : 'text-cyan-600 dark:text-cyan-300';
+          return (
+            <div key={idx}>
+              <span className={`font-bold ${badgeColor}`}>{heading}:</span>{' '}
+              <span>{body}</span>
+            </div>
+          );
+        }
+        return <div key={idx}>{line}</div>;
+      })}
+    </div>
+  );
+}
+
 export function SecurityAssistant(props: SecurityAssistantProps) {
   const voiceSupported =
     typeof window !== 'undefined' &&
@@ -41,13 +79,17 @@ export function SecurityAssistant(props: SecurityAssistantProps) {
     );
   const voiceEnabled = props.settings?.voice_assistant_enabled ?? true;
   const language = props.settings?.assistant_language || 'en-US';
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const [autoSpeak, setAutoSpeak] = useState<boolean>(Boolean(props.settings?.auto_speak_replies));
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
       id: 'welcome',
       role: 'assistant',
-      text: `Hello @${props.profile.username}. I am your Personal Chakravyuh AI Security Assistant. Ask me about your real Risk Score (${props.risk.riskScore}/100 — ${props.risk.riskLevel.toUpperCase()}), login activity, IDS alerts, firewall events, or vault encryption.`,
+      text:
+        `Verified Facts: Connected to live telemetry for @${props.profile.username}. Current Risk Score is ${props.risk.riskScore}/100 (${props.risk.riskLevel.toUpperCase()}) with ${props.idsAlerts.filter((a) => !a.resolved).length} open IDS alert(s) and ${props.vaultCount} encrypted Vault item(s).\n` +
+        `Suspicious Indicators: ${props.risk.factors[0]?.label || 'No active penalty factors currently flagged.'}\n` +
+        `Recommended Actions: Ask naturally about alerts, recent logins, suspicious URLs (paste any link), unsafe attachments, or follow up on any previous reply.`,
       timestamp: new Date().toLocaleTimeString(),
       engineLabel: 'Telemetry Grounded',
     },
@@ -56,6 +98,12 @@ export function SecurityAssistant(props: SecurityAssistantProps) {
   const [sending, setSending] = useState(false);
   const [listening, setListening] = useState(false);
   const [voiceError, setVoiceError] = useState('');
+
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [messages, sending]);
 
   const speakText = (text: string) => {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -92,7 +140,7 @@ export function SecurityAssistant(props: SecurityAssistantProps) {
     try {
       const apiHistory = nextHistory
         .filter((m) => m.id !== 'welcome')
-        .slice(-6)
+        .slice(-8)
         .map((m) => ({ role: m.role, content: m.text }));
 
       const res = await apiRequest<{
@@ -118,7 +166,7 @@ export function SecurityAssistant(props: SecurityAssistantProps) {
             ? `Groq AI (${res.data.modelUsed})`
             : res.data.engineMode === 'openai_llm'
             ? `OpenAI (${res.data.modelUsed})`
-            : 'Deterministic Rule Engine';
+            : 'Telemetry Rule Engine';
       } else {
         replyText = generateAssistantReply(q, {
           profile: props.profile,
@@ -206,15 +254,15 @@ export function SecurityAssistant(props: SecurityAssistantProps) {
   };
 
   const quickPrompts = [
-    'What is my security status?',
-    'Summarize my recent logins',
-    'Are there any open IDS alerts?',
-    'How can I harden my account?',
-    'Explain my vault encryption',
+    'Explain my current security status',
+    'Check my recent logins for anomalies',
+    'Explain any open IDS alerts',
+    'How do I spot phishing or unsafe files?',
+    'Check http://login-verify.tk/confirm-otp',
   ];
 
   return (
-    <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 flex flex-col h-[580px]">
+    <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 flex flex-col h-[590px]">
       <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
         <div className="flex items-center gap-3">
           <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25">
@@ -223,8 +271,8 @@ export function SecurityAssistant(props: SecurityAssistantProps) {
           <div>
             <h3 className="font-bold text-base">Personal AI Security Assistant</h3>
             <p className="text-xs text-slate-500">
-              Scoped to @{props.profile.username} &bull; Language: {language} &bull;{' '}
-              {voiceSupported ? 'Voice Ready' : 'Text Mode'}
+              Scoped to @{props.profile.username} &bull; {language} &bull;{' '}
+              {voiceSupported ? 'Voice & Text Ready' : 'Text Mode'}
             </p>
           </div>
         </div>
@@ -255,33 +303,45 @@ export function SecurityAssistant(props: SecurityAssistantProps) {
           </button>
           <span className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-medium">
             <Sparkles className="w-3.5 h-3.5" />
-            Groq / Telemetry
+            Verified Telemetry
           </span>
         </div>
       </div>
 
+      <div className="mt-2 px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 flex items-center gap-2">
+        <ShieldCheck className="w-3.5 h-3.5 text-cyan-500 shrink-0" />
+        <span>
+          Distinguishes <strong>Verified Facts</strong>, <strong>Suspicious Indicators</strong>, and{' '}
+          <strong>Recommended Actions</strong>. Uses only your authorized telemetry.
+        </span>
+      </div>
+
       {voiceError && (
-        <div className="mt-3 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-800 dark:text-amber-200 text-xs">
+        <div className="mt-2 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-800 dark:text-amber-200 text-xs">
           {voiceError}
         </div>
       )}
 
-      <div className="flex-1 overflow-y-auto py-4 space-y-3 pr-1">
+      <div ref={scrollRef} className="flex-1 overflow-y-auto py-4 space-y-3 pr-1">
         {messages.map((m) => (
           <div
             key={m.id}
-            className={`flex flex-col max-w-[85%] ${
+            className={`flex flex-col max-w-[88%] ${
               m.role === 'user' ? 'ml-auto items-end' : 'mr-auto items-start'
             }`}
           >
             <div
-              className={`px-4 py-3 rounded-2xl text-xs leading-relaxed whitespace-pre-line ${
+              className={`px-4 py-3 rounded-2xl text-xs leading-relaxed ${
                 m.role === 'user'
-                  ? 'bg-cyan-600 text-white'
+                  ? 'bg-cyan-600 text-white whitespace-pre-line'
                   : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100'
               }`}
             >
-              {m.text}
+              {m.role === 'assistant' ? (
+                <FormattedAssistantMessage text={m.text} />
+              ) : (
+                m.text
+              )}
             </div>
             <div className="flex items-center gap-2 mt-1 text-[10px] text-slate-400">
               <span>{m.timestamp}</span>
@@ -302,7 +362,7 @@ export function SecurityAssistant(props: SecurityAssistantProps) {
         {sending && (
           <div className="mr-auto flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-slate-100 dark:bg-slate-800 text-xs text-slate-500">
             <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-500" />
-            Analyzing your live security telemetry...
+            Analyzing authorized security telemetry...
           </div>
         )}
       </div>
@@ -345,7 +405,7 @@ export function SecurityAssistant(props: SecurityAssistantProps) {
           type="text"
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder="Ask about your risk score, logins, IDS alerts, or vault..."
+          placeholder="Ask about alerts, suspicious URLs, unsafe files, logins, or follow up..."
           className="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs focus:outline-none focus:border-cyan-500"
         />
         <button

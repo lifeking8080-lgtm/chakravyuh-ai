@@ -10,14 +10,16 @@ import {
   RefreshCw,
   Loader2,
   Info,
+  Link2,
 } from 'lucide-react';
 import { apiRequest } from '@/lib/supabase';
-import { inspectClientInput, logSecurityEvent } from '@/lib/securityEngine';
+import { analyzeUrlSafetyClient, inspectClientInput, logSecurityEvent } from '@/lib/securityEngine';
 import type {
   UserProfile,
   FirewallEventRecord,
   IdsAlertRecord,
   RiskAssessment,
+  UrlSafetyAnalysis,
 } from '@/lib/types';
 
 interface SecurityLayersProps {
@@ -47,6 +49,11 @@ export function SecurityLayers({
     message: string;
   } | null>(null);
   const [probing, setProbing] = useState(false);
+
+  const [urlInput, setUrlInput] = useState('');
+  const [checkingUrl, setCheckingUrl] = useState(false);
+  const [urlResult, setUrlResult] = useState<UrlSafetyAnalysis | null>(null);
+  const [urlError, setUrlError] = useState('');
 
   const handleTestFirewall = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -94,7 +101,7 @@ export function SecurityLayers({
         });
         setProbeResult({
           status: 'blocked',
-          message: `Blocked locally by Layer 1 signature filter (${localCheck.rule}). Backend server database logging unavailable in offline mode.`,
+          message: `Blocked locally by Layer 1 signature filter (${localCheck.rule}). Backend gateway unavailable.`,
         });
       } else {
         setProbeResult({
@@ -108,13 +115,140 @@ export function SecurityLayers({
     }
   };
 
+  const handleInspectUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setUrlError('');
+    setUrlResult(null);
+    const candidate = urlInput.trim();
+    if (!candidate) return;
+
+    setCheckingUrl(true);
+    try {
+      const res = await apiRequest<UrlSafetyAnalysis>('/api/security/url-check', {
+        method: 'POST',
+        body: JSON.stringify({ url: candidate }),
+      });
+
+      if (res.ok && res.data) {
+        setUrlResult(res.data);
+        return;
+      }
+
+      if (res.status === 400) {
+        setUrlError(res.error || 'Invalid URL syntax.');
+        return;
+      }
+
+      const fallback = analyzeUrlSafetyClient(candidate);
+      if (fallback) {
+        setUrlResult(fallback);
+      } else {
+        setUrlError('Unable to parse URL syntax. Enter a valid web link (e.g. https://example.com/login).');
+      }
+    } finally {
+      setCheckingUrl(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
-      <div className="p-4 rounded-xl bg-cyan-500/10 border border-cyan-500/25 text-xs text-slate-700 dark:text-slate-300 flex items-start gap-3">
-        <Info className="w-4 h-4 text-cyan-600 dark:text-cyan-400 shrink-0 mt-0.5" />
-        <div>
-          <strong>Honest Architecture Transparency:</strong> Chakravyuh AI enforces real web-application security layers (HTTP Firewall &amp; Rate Limiter, Behavioral Login IDS, Client-Side AES-256-GCM Encryption with PostgreSQL RLS, and Explainable AI Risk Scoring). It does not claim operating-system kernel hooks or Wi-Fi hardware packet sniffing.
+      <div className="p-4 rounded-2xl bg-cyan-500/10 border border-cyan-500/25 text-xs text-slate-700 dark:text-slate-300 space-y-2">
+        <div className="flex items-start gap-2.5">
+          <Info className="w-4 h-4 text-cyan-600 dark:text-cyan-400 shrink-0 mt-0.5" />
+          <div>
+            <strong>Honest Security Monitoring Boundaries:</strong> Chakravyuh AI enforces real web-application and API security controls without simulating OS or network packet captures.
+          </div>
         </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2 pt-1 text-[11px]">
+          <div className="p-2.5 rounded-xl bg-white/70 dark:bg-slate-900/70 border border-cyan-500/20">
+            <div className="font-bold text-emerald-700 dark:text-emerald-300">Application-Level (Active)</div>
+            <div className="text-slate-600 dark:text-slate-400 mt-0.5">Auth, RLS isolation, Vault AES-256-GCM audit metadata, App Lock &amp; WebAuthn.</div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-white/70 dark:bg-slate-900/70 border border-cyan-500/20">
+            <div className="font-bold text-emerald-700 dark:text-emerald-300">Backend/API-Level (Active)</div>
+            <div className="text-slate-600 dark:text-slate-400 mt-0.5">HTTP firewall signatures, rate limiting, latency/status tracking &amp; behavioral IDS.</div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-white/70 dark:bg-slate-900/70 border border-amber-500/25">
+            <div className="font-bold text-amber-700 dark:text-amber-300">Device-Level (Limited)</div>
+            <div className="text-slate-600 dark:text-slate-400 mt-0.5">Browser User-Agent, session timestamps &amp; IP only (no OS kernel/process access).</div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-white/70 dark:bg-slate-900/70 border border-slate-300 dark:border-slate-700">
+            <div className="font-bold text-slate-700 dark:text-slate-300">Network-Level (Unavailable)</div>
+            <div className="text-slate-600 dark:text-slate-400 mt-0.5">Raw L2–L4 PCAP sniffing, Wi-Fi/Bluetooth radio scans &amp; router telemetry unavailable.</div>
+          </div>
+        </div>
+      </div>
+
+      {/* Static Suspicious URL & Phishing Checker */}
+      <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+        <div className="flex items-center gap-3">
+          <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25">
+            <Link2 className="w-5 h-5 text-amber-600 dark:text-amber-400" />
+          </div>
+          <div>
+            <h3 className="font-bold text-base">Suspicious URL &amp; Phishing Syntax Inspector</h3>
+            <p className="text-xs text-slate-500">
+              Deterministic zero-SSRF static check for deceptive domains, punycode homographs, raw IPs, URL shorteners, and executable lures.
+            </p>
+          </div>
+        </div>
+
+        <form onSubmit={handleInspectUrl} className="flex flex-col sm:flex-row gap-2">
+          <input
+            type="text"
+            value={urlInput}
+            onChange={(e) => setUrlInput(e.target.value)}
+            placeholder="Paste a suspicious link (e.g. http://secure-verify.tk/login/invoice.pdf.exe)"
+            className="flex-1 px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-mono focus:outline-none focus:border-amber-500"
+          />
+          <button
+            type="submit"
+            disabled={checkingUrl || !urlInput.trim()}
+            className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0"
+          >
+            {checkingUrl ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Link2 className="w-3.5 h-3.5" />}
+            Inspect URL
+          </button>
+        </form>
+
+        {urlError && (
+          <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-700 dark:text-red-300">
+            {urlError}
+          </div>
+        )}
+
+        {urlResult && (
+          <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-mono font-semibold truncate">{urlResult.normalizedUrl}</span>
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase shrink-0 ${
+                  urlResult.riskLevel === 'high'
+                    ? 'bg-red-500/15 text-red-600 dark:text-red-400'
+                    : urlResult.riskLevel === 'medium'
+                    ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                    : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                }`}
+              >
+                {urlResult.riskLevel} Risk
+              </span>
+            </div>
+            <div>
+              <strong className="text-cyan-600 dark:text-cyan-400">Verified Facts:</strong>{' '}
+              {urlResult.verifiedFacts.join(' • ')} (Static URL syntax inspection only; page was not fetched.)
+            </div>
+            <div>
+              <strong className="text-amber-600 dark:text-amber-400">Suspicious Indicators:</strong>{' '}
+              {urlResult.suspiciousIndicators.length > 0
+                ? urlResult.suspiciousIndicators.join(' ')
+                : 'None found in URL syntax.'}
+            </div>
+            <div>
+              <strong className="text-emerald-600 dark:text-emerald-400">Recommendations:</strong>{' '}
+              {urlResult.recommendations.join(' ')}
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -136,7 +270,7 @@ export function SecurityLayers({
             </div>
 
             <p className="text-xs text-slate-600 dark:text-slate-400 mb-4 leading-relaxed">
-              Test the live firewall pipeline below with either a benign message or a simulated SQLi/XSS string to observe real-time rule matching and database logging.
+              Test the live firewall pipeline below with either a benign message or a SQLi/XSS payload to observe real-time rule matching and database logging.
             </p>
 
             <form onSubmit={handleTestFirewall} className="space-y-3 mb-4">

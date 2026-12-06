@@ -56,11 +56,30 @@ export interface AccessRequestRecord {
 
 export type VaultItemType = 'text' | 'image' | 'document';
 
+export type VaultItemCategory =
+  | 'bank_account'
+  | 'digital_id'
+  | 'secret_credential'
+  | 'confidential_note'
+  | 'uploaded_file';
+
+export interface VaultFolderRecord {
+  id: string;
+  user_id: string;
+  name: string;
+  color?: string | null;
+  created_at: string;
+  updated_at?: string;
+}
+
 export interface VaultItemRecord {
   id: string;
   user_id: string;
   label: string;
   item_type: VaultItemType;
+  folder_id?: string | null;
+  category?: VaultItemCategory | null;
+  aad_version?: number | null;
   ciphertext: string;
   iv: string;
   salt: string;
@@ -126,6 +145,52 @@ export interface FirewallEventRecord {
   created_at: string;
 }
 
+export interface FirewallRulesConfig {
+  sqli: boolean;
+  xss: boolean;
+  path_traversal: boolean;
+  command_injection: boolean;
+  null_byte: boolean;
+  rate_limiting: boolean;
+  scanner_block: boolean;
+}
+
+export interface SystemSecurityConfig {
+  firewall_enabled: boolean;
+  ids_enabled: boolean;
+  firewall_rules: FirewallRulesConfig;
+  rate_limit_general: number;
+  rate_limit_sensitive: number;
+}
+
+export type TrafficDirection = 'incoming' | 'outgoing';
+export type TrafficAction = 'allowed' | 'throttled' | 'blocked' | 'error';
+
+export interface TrafficLogEntry {
+  id: string;
+  direction: TrafficDirection;
+  method: string;
+  endpoint: string;
+  status_code: number;
+  latency_ms: number;
+  source_ip: string | null;
+  user_id: string | null;
+  action: TrafficAction;
+  service_target: string;
+  created_at: string;
+}
+
+export interface TrafficSummarySnapshot {
+  collectedSince: string;
+  lastEventCollectedAt: string | null;
+  totalIncoming: number;
+  totalOutgoing: number;
+  failedRequests: number;
+  blockedOrThrottledRequests: number;
+  avgLatencyMs: number;
+  recentLogs: TrafficLogEntry[];
+}
+
 export interface BlockedIpRecord {
   id: string;
   ip_address: string;
@@ -140,6 +205,9 @@ export interface IdsAlertRecord {
   id: string;
   user_id: string | null;
   alert_type: string;
+  category?: string | null;
+  request_ref?: string | null;
+  recommended_response?: string | null;
   severity: RiskLevel;
   source_ip: string | null;
   description: string;
@@ -204,14 +272,33 @@ export interface HealthStatus {
   service: string;
   timestamp: string;
   supabaseConfigured: boolean;
+  supabaseConnected?: boolean;
+  supabaseDbLatencyMs?: number | null;
+  authServiceStatus?: 'healthy' | 'degraded' | 'unconfigured';
   aiEngineMode: 'deterministic_rule_engine' | 'hybrid_llm_assisted';
   groqConfigured?: boolean;
+  openAiConfigured?: boolean;
   emergencyLockdown?: boolean;
+  firewallEnabled?: boolean;
+  idsEnabled?: boolean;
+  firewallRules?: FirewallRulesConfig;
+  rateLimitGeneral?: number;
+  rateLimitSensitive?: number;
+  monitoringPipelineStatus?: string;
+  lastEventCollectedAt?: string | null;
+  trafficTotals?: {
+    totalIncoming: number;
+    totalOutgoing: number;
+    failedRequests: number;
+    blockedOrThrottledRequests: number;
+    avgLatencyMs: number;
+  };
   uptimeSeconds?: number;
   latencyMs?: number;
 }
 
 export type ThreatClassification = 'confirmed_threat' | 'potential_threat';
+export type ThreeTierThreatStatus = 'normal_activity' | 'suspicious_activity' | 'confirmed_incident';
 
 export interface IpThreatSummary {
   ipAddress: string;
@@ -227,6 +314,7 @@ export interface IpThreatSummary {
 export interface RealIdsAnalysisSnapshot {
   analyzedAt: string;
   windowHours: number;
+  idsEnabled?: boolean;
   threatLevel: 'nominal' | 'elevated' | 'high' | 'critical';
   confirmedThreatsCount: number;
   potentialThreatsCount: number;
@@ -239,11 +327,16 @@ export interface RealIdsAnalysisSnapshot {
   classifiedIncidents: Array<{
     id: string;
     alertType: string;
+    category?: string;
     classification: ThreatClassification;
+    threeTierStatus?: ThreeTierThreatStatus;
     severity: RiskLevel;
     sourceIp: string | null;
     description: string;
     actionTaken: string;
+    requestRef?: string | null;
+    recommendedResponse?: string;
+    isTestEvent?: boolean;
     createdAt: string;
   }>;
   topSuspiciousIps: IpThreatSummary[];
@@ -261,3 +354,12 @@ export interface AdminIdsAnalysisResult {
   modelUsed: string;
 }
 
+export interface UrlSafetyAnalysis {
+  normalizedUrl: string;
+  hostname: string;
+  protocol: string;
+  riskLevel: 'low' | 'medium' | 'high';
+  verifiedFacts: string[];
+  suspiciousIndicators: string[];
+  recommendations: string[];
+}

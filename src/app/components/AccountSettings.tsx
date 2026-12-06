@@ -722,6 +722,9 @@ export function AccountSettings({
         items?: Array<{
           label: string;
           item_type: 'text' | 'image' | 'document';
+          folder_id?: string | null;
+          category?: string | null;
+          aad_version?: number | null;
           ciphertext: string;
           iv: string;
           salt: string;
@@ -777,6 +780,8 @@ export function AccountSettings({
           user_id: profile.id,
           label: item.label.trim().slice(0, 120),
           item_type: item.item_type,
+          category: typeof item.category === 'string' ? item.category.slice(0, 40) : null,
+          aad_version: typeof item.aad_version === 'number' ? item.aad_version : 1,
           ciphertext: item.ciphertext,
           iv: item.iv,
           salt: item.salt,
@@ -795,9 +800,13 @@ export function AccountSettings({
         });
       }
 
-      const { error } = await supabase.from('vault_items').insert(rowsToInsert);
-      if (error) {
-        setFeedback({ type: 'err', text: error.message });
+      let insertRes = await supabase.from('vault_items').insert(rowsToInsert);
+      if (insertRes.error && /column|category|aad_version/i.test(insertRes.error.message)) {
+        const legacyRows = rowsToInsert.map(({ category: _c, aad_version: _a, ...rest }) => rest);
+        insertRes = await supabase.from('vault_items').insert(legacyRows);
+      }
+      if (insertRes.error) {
+        setFeedback({ type: 'err', text: insertRes.error.message });
         return;
       }
 
@@ -1654,7 +1663,17 @@ export function AccountSettings({
               <div className="flex justify-between py-2 border-b border-slate-100 dark:border-slate-800">
                 <span className="text-slate-500">PostgreSQL &amp; RLS Backend</span>
                 <span className="font-semibold">
-                  {healthStatus?.supabaseConfigured ? 'Connected (Service Role Active)' : 'Client-Only / Unconfigured'}
+                  {healthStatus?.supabaseConnected
+                    ? `Connected (${healthStatus.supabaseDbLatencyMs ?? 0} ms)`
+                    : healthStatus?.supabaseConfigured
+                    ? 'Configured (DB Unreachable)'
+                    : 'Not Configured'}
+                </span>
+              </div>
+              <div className="flex justify-between py-2 border-b border-slate-100 dark:border-slate-800">
+                <span className="text-slate-500">Firewall / IDS Protection</span>
+                <span className="font-semibold">
+                  FW {healthStatus?.firewallEnabled !== false ? 'ON' : 'OFF'} &bull; IDS {healthStatus?.idsEnabled !== false ? 'ON' : 'OFF'}
                 </span>
               </div>
               <div className="flex justify-between py-2 border-b border-slate-100 dark:border-slate-800">
@@ -1673,7 +1692,7 @@ export function AccountSettings({
               </div>
               <div className="flex justify-between py-2">
                 <span className="text-slate-500">Application Version</span>
-                <span className="font-mono font-semibold">Chakravyuh AI v2.3.0</span>
+                <span className="font-mono font-semibold">Chakravyuh AI v2.4.0</span>
               </div>
             </div>
           </div>

@@ -1,13 +1,48 @@
 import type { Request, Response, NextFunction } from 'express';
 import { getSupabaseAdmin } from '../lib/supabaseAdmin.js';
 import { realtimeBus } from '../services/realtimeBus.js';
-import { evaluateApiTrafficEvent, recordAndBroadcastIdsAlert } from '../services/idsService.js';
+import {
+  evaluateApiTrafficEvent,
+  isIdsMonitoringEnabled,
+  recordAndBroadcastIdsAlert,
+  setIdsMonitoringEnabled,
+} from '../services/idsService.js';
+import { recordTrafficEvent, type TrafficAction } from '../services/trafficMonitor.js';
 
 export interface FirewallRuleMatch {
   rule: string;
+  ruleKey: keyof FirewallRulesConfig;
   severity: 'low' | 'medium' | 'high' | 'critical';
   matchedPattern: string;
 }
+
+export interface FirewallRulesConfig {
+  sqli: boolean;
+  xss: boolean;
+  path_traversal: boolean;
+  command_injection: boolean;
+  null_byte: boolean;
+  rate_limiting: boolean;
+  scanner_block: boolean;
+}
+
+export interface SystemSecurityConfig {
+  firewall_enabled: boolean;
+  ids_enabled: boolean;
+  firewall_rules: FirewallRulesConfig;
+  rate_limit_general: number;
+  rate_limit_sensitive: number;
+}
+
+export const DEFAULT_FIREWALL_RULES: FirewallRulesConfig = {
+  sqli: true,
+  xss: true,
+  path_traversal: true,
+  command_injection: true,
+  null_byte: true,
+  rate_limiting: true,
+  scanner_block: true,
+};
 
 interface RateBucket {
   count: number;
@@ -31,32 +66,110 @@ let memoryLockdown: LockdownState = {
   activated_by_email: null,
   activated_at: null,
 };
+
+let memorySecurityConfig: SystemSecurityConfig = {
+  firewall_enabled: true,
+  ids_enabled: true,
+  firewall_rules: { ...DEFAULT_FIREWALL_RULES },
+  rate_limit_general: 120,
+  rate_limit_sensitive: 25,
+};
+
 let lastLockdownSync = 0;
 
-export async function getSystemLockdownState(): Promise<LockdownState> {
+function normalizeRules(raw: unknown): FirewallRulesConfig {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  return {
+    sqli: obj.sqli !== undefined ? Boolean(obj.sqli) : DEFAULT_FIREWALL_RULES.sqli,
+    xss: obj.xss !== undefined ? Boolean(obj.xss) : DEFAULT_FIREWALL_RULES.xss,
+    path_traversal:
+      obj.path_traversal !== undefined ? Boolean(obj.path_traversal) : DEFAULT_FIREWALL_RULES.path_traversal,
+    command_injection:
+      obj.command_injection !== undefined ? Boolean(obj.command_injection) : DEFAULT_FIREWALL_RULES.command_injection,
+    null_byte: obj.null_byte !== undefined ? Boolean(obj.null_byte) : DEFAULT_FIREWALL_RULES.null_byte,
+    rate_limiting:
+      obj.rate_limiting !== undefined ? Boolean(obj.rate_limiting) : DEFAULT_FIREWALL_RULES.rate_limiting,
+    scanner_block:
+      obj.scanner_block !== undefined ? Boolean(obj.scanner_block) : DEFAULT_FIREWALL_RULES.scanner_block,
+  };
+}
+
+function clampRateLimit(val: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+async function syncSecurityStateFromDb() {
   const now = Date.now();
   const admin = getSupabaseAdmin();
-  if (admin && now - lastLockdownSync > 5000) {
-    try {
-      const { data } = await admin
-        .from('system_security_state')
-        .select('emergency_lockdown, lockdown_reason, activated_by_email, activated_at')
-        .eq('id', 1)
-        .maybeSingle();
-      if (data) {
-        memoryLockdown = {
-          emergency_lockdown: Boolean(data.emergency_lockdown),
-          lockdown_reason: data.lockdown_reason ?? null,
-          activated_by_email: data.activated_by_email ?? null,
-          activated_at: data.activated_at ?? null,
-        };
-      }
+  if (!admin || now - lastLockdownSync <= 5000) return;
+
+  try {
+    const full = await admin
+      .from('system_security_state')
+      .select(
+        'emergency_lockdown, lockdown_reason, activated_by_email, activated_at, firewall_enabled, ids_enabled, firewall_rules, rate_limit_general, rate_limit_sensitive'
+      )
+      .eq('id', 1)
+      .maybeSingle();
+
+    if (!full.error && full.data) {
+      const d = full.data as Record<string, unknown>;
+      memoryLockdown = {
+        emergency_lockdown: Boolean(d.emergency_lockdown),
+        lockdown_reason: (d.lockdown_reason as string | null) ?? null,
+        activated_by_email: (d.activated_by_email as string | null) ?? null,
+        activated_at: (d.activated_at as string | null) ?? null,
+      };
+      memorySecurityConfig = {
+        firewall_enabled: d.firewall_enabled !== undefined ? Boolean(d.firewall_enabled) : true,
+        ids_enabled: d.ids_enabled !== undefined ? Boolean(d.ids_enabled) : true,
+        firewall_rules: normalizeRules(d.firewall_rules),
+        rate_limit_general: clampRateLimit(d.rate_limit_general, 120, 10, 2000),
+        rate_limit_sensitive: clampRateLimit(d.rate_limit_sensitive, 25, 5, 500),
+      };
+      setIdsMonitoringEnabled(memorySecurityConfig.ids_enabled);
       lastLockdownSync = now;
-    } catch {
-      // Migration 005 might not be applied yet; keep in-memory state
+      return;
     }
+
+    // Fallback query if migration 006 columns are not yet applied
+    const base = await admin
+      .from('system_security_state')
+      .select('emergency_lockdown, lockdown_reason, activated_by_email, activated_at')
+      .eq('id', 1)
+      .maybeSingle();
+
+    if (!base.error && base.data) {
+      memoryLockdown = {
+        emergency_lockdown: Boolean(base.data.emergency_lockdown),
+        lockdown_reason: base.data.lockdown_reason ?? null,
+        activated_by_email: base.data.activated_by_email ?? null,
+        activated_at: base.data.activated_at ?? null,
+      };
+    }
+    lastLockdownSync = now;
+  } catch {
+    // Migration 005/006 might not be applied yet; keep in-memory state
+    lastLockdownSync = now;
   }
+}
+
+export async function getSystemLockdownState(): Promise<LockdownState> {
+  await syncSecurityStateFromDb();
   return memoryLockdown;
+}
+
+export async function getSystemSecurityConfig(): Promise<SystemSecurityConfig> {
+  await syncSecurityStateFromDb();
+  return {
+    firewall_enabled: memorySecurityConfig.firewall_enabled,
+    ids_enabled: isIdsMonitoringEnabled(),
+    firewall_rules: { ...memorySecurityConfig.firewall_rules },
+    rate_limit_general: memorySecurityConfig.rate_limit_general,
+    rate_limit_sensitive: memorySecurityConfig.rate_limit_sensitive,
+  };
 }
 
 export function setMemoryLockdownState(state: LockdownState) {
@@ -64,37 +177,67 @@ export function setMemoryLockdownState(state: LockdownState) {
   lastLockdownSync = Date.now();
 }
 
+export function setMemorySecurityConfig(next: Partial<SystemSecurityConfig>): SystemSecurityConfig {
+  memorySecurityConfig = {
+    firewall_enabled:
+      next.firewall_enabled !== undefined ? Boolean(next.firewall_enabled) : memorySecurityConfig.firewall_enabled,
+    ids_enabled: next.ids_enabled !== undefined ? Boolean(next.ids_enabled) : memorySecurityConfig.ids_enabled,
+    firewall_rules: next.firewall_rules
+      ? normalizeRules({ ...memorySecurityConfig.firewall_rules, ...next.firewall_rules })
+      : { ...memorySecurityConfig.firewall_rules },
+    rate_limit_general: clampRateLimit(next.rate_limit_general, memorySecurityConfig.rate_limit_general, 10, 2000),
+    rate_limit_sensitive: clampRateLimit(
+      next.rate_limit_sensitive,
+      memorySecurityConfig.rate_limit_sensitive,
+      5,
+      500
+    ),
+  };
+  setIdsMonitoringEnabled(memorySecurityConfig.ids_enabled);
+  lastLockdownSync = Date.now();
+  return { ...memorySecurityConfig, firewall_rules: { ...memorySecurityConfig.firewall_rules } };
+}
+
 const ATTACK_SIGNATURES: Array<{
   rule: string;
+  ruleKey: keyof FirewallRulesConfig;
   severity: 'medium' | 'high' | 'critical';
   regex: RegExp;
 }> = [
   {
     rule: 'FW_SQL_INJECTION',
+    ruleKey: 'sqli',
     severity: 'critical',
     regex: /(\b(union\s+all\s+select|union\s+select|drop\s+table|insert\s+into|delete\s+from|update\s+\w+\s+set|exec(\s|\+)+(s|x)p\w+|information_schema)\b|'\s*(or|and)\s*'?\d+'?\s*=\s*'?\d+'?|\b(or|and)\s+\d+\s*=\s*\d+\b|--\s*$)/i,
   },
   {
     rule: 'FW_XSS_PAYLOAD',
+    ruleKey: 'xss',
     severity: 'high',
     regex: /(<\s*script\b|javascript\s*:|on(error|load|mouseover|focus|click)\s*=|<\s*iframe\b|document\.cookie)/i,
   },
   {
     rule: 'FW_PATH_TRAVERSAL',
+    ruleKey: 'path_traversal',
     severity: 'high',
     regex: /(\.\.\/|\.\.\\|%2e%2e%2f|%2e%2e\\|\/(etc\/passwd|etc\/shadow|windows\/win\.ini))/i,
   },
   {
     rule: 'FW_COMMAND_INJECTION',
+    ruleKey: 'command_injection',
     severity: 'critical',
     regex: /(;\s*(rm\s+-rf|cat\s+\/|wget\s+|curl\s+|nc\s+|bash\s+|sh\s+)|\$\([^)]+\)|`[^`]+`|\|\|\s*(bash|sh|cat|id|whoami))/i,
   },
   {
     rule: 'FW_NULL_BYTE_INJECTION',
+    ruleKey: 'null_byte',
     severity: 'medium',
     regex: /(%00|\x00)/i,
   },
 ];
+
+const SCANNER_UA_REGEX =
+  /(sqlmap|nikto|nmap|masscan|nuclei|gobuster|dirbuster|wpscan|hydra|medusa|acunetix|nessus|zgrab|ffuf)/i;
 
 export function extractClientIp(req: Request): string {
   const fwd = req.headers['x-forwarded-for'];
@@ -104,13 +247,20 @@ export function extractClientIp(req: Request): string {
     .slice(0, 64);
 }
 
-export function inspectPayloadForAttacks(input: string): FirewallRuleMatch | null {
+export function inspectPayloadForAttacks(
+  input: string,
+  enabledRules?: Partial<FirewallRulesConfig>
+): FirewallRuleMatch | null {
   if (!input || typeof input !== 'string') return null;
   for (const sig of ATTACK_SIGNATURES) {
+    if (enabledRules && enabledRules[sig.ruleKey] === false) {
+      continue;
+    }
     const match = input.match(sig.regex);
     if (match) {
       return {
         rule: sig.rule,
+        ruleKey: sig.ruleKey,
         severity: sig.severity,
         matchedPattern: match[0].slice(0, 80),
       };
@@ -123,6 +273,10 @@ function sanitizeForLog(raw: string): string {
   return raw
     .replace(/"(password|pin|passphrase|ciphertext|token|authorization)"\s*:\s*"[^"]*"/gi, '"$1":"[REDACTED]"')
     .slice(0, 240);
+}
+
+function sanitizeEndpointForTrafficLog(endpoint: string): string {
+  return endpoint.replace(/([?&](token|access_token|secret|key)=)[^&\s]*/gi, '$1[REDACTED]').slice(0, 240);
 }
 
 export async function recordFirewallEvent(params: {
@@ -146,7 +300,7 @@ export async function recordFirewallEvent(params: {
         user_id: params.userId || null,
         source_ip: params.sourceIp,
         method: params.method,
-        endpoint: params.endpoint,
+        endpoint: sanitizeEndpointForTrafficLog(params.endpoint),
         rule_triggered: params.ruleTriggered,
         action: params.action,
         severity: params.severity,
@@ -170,7 +324,7 @@ export async function recordFirewallEvent(params: {
           status: params.action === 'blocked' ? 'error' : 'warning',
           severity: params.severity,
           actor: params.sourceIp,
-          details: `Firewall ${params.action} ${params.method} ${params.endpoint} (rule: ${params.ruleTriggered})`,
+          details: `Firewall ${params.action} ${params.method} ${sanitizeEndpointForTrafficLog(params.endpoint)} (rule: ${params.ruleTriggered})`,
           ip_address: params.sourceIp,
         })
         .select('*')
@@ -186,32 +340,54 @@ export async function recordFirewallEvent(params: {
 }
 
 export async function firewallMiddleware(req: Request, res: Response, next: NextFunction) {
+  const startedAtNs = process.hrtime.bigint();
   const sourceIp = extractClientIp(req);
   const endpoint = req.originalUrl || req.url;
+  const safeEndpoint = sanitizeEndpointForTrafficLog(endpoint);
   const method = req.method;
   const userAgent = req.headers['user-agent'] || 'unknown';
   const admin = getSupabaseAdmin();
 
   res.on('finish', () => {
+    const latencyMs = Number(process.hrtime.bigint() - startedAtNs) / 1_000_000;
+    const authUserId = (req as { authUser?: { id?: string } }).authUser?.id || null;
+    const fwAction = (res.locals as { fwAction?: TrafficAction }).fwAction;
+
+    void recordTrafficEvent({
+      direction: 'incoming',
+      method,
+      endpoint: safeEndpoint,
+      statusCode: res.statusCode,
+      latencyMs,
+      sourceIp,
+      userId: authUserId,
+      action: fwAction,
+      serviceTarget: 'gateway',
+    });
+
     void evaluateApiTrafficEvent({
       sourceIp,
       method,
-      endpoint,
+      endpoint: safeEndpoint,
       statusCode: res.statusCode,
       userAgent,
-      userId: (req as { authUser?: { id?: string } }).authUser?.id || null,
+      userId: authUserId,
     });
   });
 
-  const lockdown = await getSystemLockdownState();
+  await syncSecurityStateFromDb();
+  const lockdown = memoryLockdown;
+  const secConfig = memorySecurityConfig;
+
   if (lockdown.emergency_lockdown) {
     const isAdminBypassPath =
       /^\/api\/(health|auth\/admin-login|webauthn\/auth\/|admin\/)/.test(endpoint);
     if (!isAdminBypassPath) {
+      res.locals.fwAction = 'blocked';
       await recordFirewallEvent({
         sourceIp,
         method,
-        endpoint,
+        endpoint: safeEndpoint,
         ruleTriggered: 'FW_EMERGENCY_LOCKDOWN',
         action: 'blocked',
         severity: 'critical',
@@ -228,11 +404,18 @@ export async function firewallMiddleware(req: Request, res: Response, next: Next
     }
   }
 
+  // If administrator explicitly disabled firewall enforcement (Emergency Lockdown above still applies), pass through
+  if (!secConfig.firewall_enabled) {
+    next();
+    return;
+  }
+
   if (memoryBlockedIps.has(sourceIp)) {
+    res.locals.fwAction = 'blocked';
     await recordFirewallEvent({
       sourceIp,
       method,
-      endpoint,
+      endpoint: safeEndpoint,
       ruleTriggered: 'FW_IP_BLOCKLIST',
       action: 'blocked',
       severity: 'high',
@@ -256,10 +439,11 @@ export async function firewallMiddleware(req: Request, res: Response, next: Next
 
       if (blocked) {
         memoryBlockedIps.add(sourceIp);
+        res.locals.fwAction = 'blocked';
         await recordFirewallEvent({
           sourceIp,
           method,
-          endpoint,
+          endpoint: safeEndpoint,
           ruleTriggered: 'FW_IP_BLOCKLIST',
           action: 'blocked',
           severity: 'high',
@@ -277,25 +461,48 @@ export async function firewallMiddleware(req: Request, res: Response, next: Next
     }
   }
 
+  if (secConfig.firewall_rules.scanner_block && userAgent && SCANNER_UA_REGEX.test(userAgent)) {
+    const scannerMatch = userAgent.match(SCANNER_UA_REGEX)?.[0] || 'scanner';
+    res.locals.fwAction = 'blocked';
+    await recordFirewallEvent({
+      sourceIp,
+      method,
+      endpoint: safeEndpoint,
+      ruleTriggered: 'FW_SCANNER_USER_AGENT',
+      action: 'blocked',
+      severity: 'high',
+      payloadExcerpt: `Scanner signature blocked: ${scannerMatch}`,
+      userAgent,
+    });
+    res.status(403).json({
+      error: `Automated scanner signature blocked by Chakravyuh AI Firewall (${scannerMatch}).`,
+      rule: 'FW_SCANNER_USER_AGENT',
+    });
+    return;
+  }
+
   const now = Date.now();
   const isStreamOrHealth = /^\/api\/(admin\/events\/stream|health)(\/|\?|$)/i.test(endpoint);
   const isSensitiveEndpoint = /\/(auth|login|probe|webauthn)(\/|\?|$)/i.test(endpoint);
-  const maxRequests = isSensitiveEndpoint ? 25 : 120;
+  const maxRequests = isSensitiveEndpoint
+    ? secConfig.rate_limit_sensitive
+    : secConfig.rate_limit_general;
   const windowMs = 60_000;
   const bucketKey = `${sourceIp}:${isSensitiveEndpoint ? 'sensitive' : 'general'}`;
   const bucket = rateBuckets.get(bucketKey);
 
-  if (!isStreamOrHealth) {
+  if (secConfig.firewall_rules.rate_limiting && !isStreamOrHealth) {
     if (!bucket || now - bucket.windowStart > windowMs) {
       rateBuckets.set(bucketKey, { count: 1, windowStart: now });
     } else {
       bucket.count += 1;
       if (bucket.count > maxRequests) {
         const retryAfterSec = Math.ceil((bucket.windowStart + windowMs - now) / 1000);
+        res.locals.fwAction = 'throttled';
         await recordFirewallEvent({
           sourceIp,
           method,
-          endpoint,
+          endpoint: safeEndpoint,
           ruleTriggered: 'FW_RATE_LIMIT_EXCEEDED',
           action: 'throttled',
           severity: 'medium',
@@ -329,13 +536,14 @@ export async function firewallMiddleware(req: Request, res: Response, next: Next
   })();
 
   const combinedInput = `${decodeURIComponentSafe(endpoint)} ${sanitizedBodyForScan}`;
-  const attackMatch = inspectPayloadForAttacks(combinedInput);
+  const attackMatch = inspectPayloadForAttacks(combinedInput, secConfig.firewall_rules);
 
   if (attackMatch) {
+    res.locals.fwAction = 'blocked';
     await recordFirewallEvent({
       sourceIp,
       method,
-      endpoint,
+      endpoint: safeEndpoint,
       ruleTriggered: attackMatch.rule,
       action: 'blocked',
       severity: attackMatch.severity,
@@ -347,9 +555,14 @@ export async function firewallMiddleware(req: Request, res: Response, next: Next
       alertType: 'IDS_INJECTION_PROBE_DETECTED',
       severity: attackMatch.severity,
       sourceIp,
-      description: `Firewall blocked ${attackMatch.rule} attempt on ${method} ${endpoint} from IP ${sourceIp}.`,
+      requestRef: `${method} ${safeEndpoint}`,
+      description: `Firewall blocked ${attackMatch.rule} attempt on ${method} ${safeEndpoint} from IP ${sourceIp}.`,
       actionTaken: `Blocked with HTTP 403 (${attackMatch.rule})`,
-      metadata: { rule: attackMatch.rule, endpoint, matchedPattern: attackMatch.matchedPattern },
+      metadata: {
+        rule: attackMatch.rule,
+        endpoint: safeEndpoint,
+        matchedPattern: attackMatch.matchedPattern,
+      },
     });
 
     const v = violationCounts.get(sourceIp);
@@ -386,6 +599,7 @@ export async function firewallMiddleware(req: Request, res: Response, next: Next
               alertType: 'IDS_REPEAT_FIREWALL_INTRUSION',
               severity: 'critical',
               sourceIp,
+              requestRef: `${method} ${safeEndpoint}`,
               description: `IP ${sourceIp} triggered ${v.count} blocked payload rules within 15 minutes and was automatically quarantined.`,
               actionTaken: 'IP added to active Firewall Blocklist',
               metadata: { rule: attackMatch.rule, violation_count: v.count },

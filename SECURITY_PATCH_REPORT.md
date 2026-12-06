@@ -1,4 +1,30 @@
-# Chakravyuh AI v2.2 — Security Patch Report
+# Chakravyuh AI v2.4.0 — Security & Architecture Upgrade Report
+
+## Upgrades implemented in v2.4.0
+
+- **User Portal & Privacy (`DataVault.tsx`, `UserDashboard.tsx`, `AccountSettings.tsx`, `006_vault_folders_and_monitoring.sql`)**:
+  - Reorganized navigation into `Dashboard`, `My Digital Vault`, `Security`, `Notifications`, and `Settings`.
+  - Added owner-only `vault_folders` table (RLS `auth.uid() = user_id`, zero admin policies), structured Vault categories (`bank_account`, `digital_id`, `secret_credential`, `confidential_note`, `uploaded_file`), per-item salt AAD v2 encryption (`{userId}:v2:{itemSalt}`), and broader document support (PDF, PPT/PPTX, DOC/DOCX, JPG, PNG, WebP, TXT, CSV, JSON).
+  - Enforced hidden-by-default secrets, Copy after mandatory 60-second owner re-authentication (no plaintext secret download/export), and `.chakravyuh.enc.json` AES-256-GCM encrypted file download packages with owner-verified decryption.
+- **AI Personal Security Assistant (`aiIntelligence.ts`, `securityEngine.ts`, `urlAnalyzer.ts`, `SecurityAssistant.tsx`, `SecurityLayers.tsx`)**:
+  - Grounded responses in authorized user telemetry with clear separation of **Verified Facts**, **Suspicious Indicators**, and **Recommended Actions**.
+  - Added zero-SSRF static URL/phishing syntax inspection (`/api/security/url-check`) and honest 4-tier Monitoring Layer Boundary disclosure (Application / Backend API / Limited Device / Unavailable Network PCAP).
+- **Admin Governance Console (`AdminDashboard.tsx`, `trafficMonitor.ts`, `firewall.ts`, `idsService.ts`, `api.ts`)**:
+  - Added **Traffic Monitor** capturing genuine incoming HTTP/API requests and measurable outgoing backend service calls with real latency, status codes, and SSE live streaming (`traffic_event`).
+  - Added configurable Layer 1 Firewall rule toggles (SQLi, XSS, Path Traversal, Command Injection, Null-Byte, Scanner UA, Rate Limiting), adjustable rate thresholds, master Firewall/IDS toggles (`/api/admin/firewall/config`), 3-tier IDS classification, and labeled controlled diagnostic self-tests (`POST /api/admin/ids/controlled-test` with `is_test_event: true`).
+  - Fixed all 4 silent Supabase fallback error handlers (`ids_alerts` resolve and `blocked_ips` add/quick-block/unblock) and ordered Bearer authentication checks ahead of backend DB config checks in `requireAuth`.
+  - Live `/api/health` endpoint now pings PostgreSQL DB connectivity/latency, reports Auth service state, and exposes real gateway traffic & active policy state.
+
+## Verification status (v2.4.0)
+
+- **Passed**:
+  - `npx tsc --noEmit` (zero TypeScript errors).
+  - `npm run build` (`vite build` production bundle succeeded).
+  - Live runtime HTTP tests against Express Security Gateway on port 3000: `/api/health` live status + traffic counter tracking, `401` rejection on unauthenticated `/api/admin/traffic`, `/api/admin/firewall/config`, and `/api/security/url-check`, and `403` Firewall blocks on SQLi, XSS, path traversal, and `sqlmap` scanner User-Agent.
+  - Programmatic `tsx` verification: firewall signature toggles, static URL phishing analyzer, 3-tier IDS classification + diagnostic test metadata, and Web Crypto AES-256-GCM + AAD v2 + `.chakravyuh.enc.json` encrypted file owner verification & wrong-owner/wrong-passphrase/tampered-AAD rejection.
+- **Failed**: None among executed build, static, HTTP gateway, and cryptographic tests.
+- **Not Tested (Requires live Supabase & optional AI provider credentials)**:
+  - Live PostgreSQL migration execution (`001`–`006`), multi-account Supabase RLS isolation across two distinct authenticated user sessions, Resend recovery email delivery, and live Groq/OpenAI LLM completion calls.
 
 ## Additional changes in v2.2
 

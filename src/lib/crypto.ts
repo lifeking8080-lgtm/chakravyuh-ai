@@ -106,6 +106,105 @@ export async function decryptVaultData(
   return new TextDecoder().decode(decryptedBuffer);
 }
 
+export interface EncryptedFilePackage {
+  format: 'CHAKRAVYUH_ENCRYPTED_FILE_V1';
+  ownerId: string;
+  itemId?: string;
+  label: string;
+  itemType: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  algorithm: 'AES-256-GCM';
+  kdf: 'PBKDF2-SHA256';
+  kdfIterations: number;
+  kdfSalt: string;
+  itemSalt: string;
+  aadVersion: number;
+  iv: string;
+  ciphertext: string;
+  integrityHash: string;
+  exportedAt: string;
+}
+
+export function createEncryptedFilePackage(params: {
+  ownerId: string;
+  itemId?: string;
+  label: string;
+  itemType: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  kdfIterations: number;
+  kdfSalt: string;
+  itemSalt: string;
+  aadVersion: number;
+  iv: string;
+  ciphertext: string;
+  integrityHash: string;
+}): EncryptedFilePackage {
+  return {
+    format: 'CHAKRAVYUH_ENCRYPTED_FILE_V1',
+    ownerId: params.ownerId,
+    itemId: params.itemId,
+    label: params.label,
+    itemType: params.itemType,
+    fileName: params.fileName,
+    mimeType: params.mimeType,
+    sizeBytes: params.sizeBytes,
+    algorithm: 'AES-256-GCM',
+    kdf: 'PBKDF2-SHA256',
+    kdfIterations: params.kdfIterations,
+    kdfSalt: params.kdfSalt,
+    itemSalt: params.itemSalt,
+    aadVersion: params.aadVersion,
+    iv: params.iv,
+    ciphertext: params.ciphertext,
+    integrityHash: params.integrityHash,
+    exportedAt: new Date().toISOString(),
+  };
+}
+
+export async function decryptEncryptedFilePackage(
+  rawJsonText: string,
+  vaultPassphrase: string,
+  authenticatedOwnerId: string
+): Promise<{
+  pkg: EncryptedFilePackage;
+  plaintextPayload: string;
+}> {
+  let parsed: EncryptedFilePackage;
+  try {
+    parsed = JSON.parse(rawJsonText) as EncryptedFilePackage;
+  } catch {
+    throw new Error('Invalid encrypted package file format (expected JSON envelope).');
+  }
+
+  if (parsed.format !== 'CHAKRAVYUH_ENCRYPTED_FILE_V1' || !parsed.ciphertext || !parsed.iv || !parsed.kdfSalt) {
+    throw new Error('Unrecognized or corrupted Chakravyuh encrypted file package.');
+  }
+
+  if (parsed.ownerId !== authenticatedOwnerId) {
+    throw new Error(
+      'Authorization Denied: This encrypted file belongs to a different owner account and cannot be decrypted here.'
+    );
+  }
+
+  const key = await deriveVaultKey(
+    vaultPassphrase,
+    parsed.kdfSalt,
+    parsed.kdfIterations || VAULT_PBKDF2_ITERATIONS
+  );
+
+  const aad =
+    parsed.aadVersion === 2
+      ? `${parsed.ownerId}:v2:${parsed.itemSalt}`
+      : `${parsed.ownerId}:${parsed.itemType}:${parsed.label}`;
+
+  const plaintextPayload = await decryptVaultData(parsed.ciphertext, parsed.iv, key, aad);
+  return { pkg: parsed, plaintextPayload };
+}
+
 export async function hashAppLockPin(
   pin: string,
   existingSaltBase64?: string

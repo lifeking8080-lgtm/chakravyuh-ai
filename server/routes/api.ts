@@ -11,12 +11,16 @@ import {
   clearMemoryBlockedIp,
   getSystemLockdownState,
   setMemoryLockdownState,
+  getSystemSecurityConfig,
+  setMemorySecurityConfig,
+  type FirewallRulesConfig,
 } from '../middleware/firewall.js';
 import {
   evaluateAuthenticationEvent,
   recordFailedLoginForIds,
   recordAndBroadcastIdsAlert,
   analyzeRealIdsTelemetry,
+  isIdsMonitoringEnabled,
 } from '../services/idsService.js';
 import {
   computeUserRiskAssessment,
@@ -32,6 +36,12 @@ import {
   verifyWebAuthnRegistration,
   verifyWebAuthnAssertion,
 } from '../services/webauthnService.js';
+import {
+  getLastEventCollectedAt,
+  getTrafficSnapshot,
+  recordTrafficEvent,
+} from '../services/trafficMonitor.js';
+import { analyzeUrlStaticSafety } from '../services/urlAnalyzer.js';
 
 export const apiRouter = Router();
 
@@ -249,18 +259,82 @@ async function ensureUserProfileAndRequest(params: {
 }
 
 apiRouter.get('/health', async (_req, res) => {
-  const lockdown = await getSystemLockdownState();
+  const [lockdown, secConfig, trafficSummary] = await Promise.all([
+    getSystemLockdownState(),
+    getSystemSecurityConfig(),
+    getTrafficSnapshot(10),
+  ]);
   const groqConfigured = Boolean(process.env.GROQ_API_KEY?.trim());
   const openAiConfigured = Boolean(process.env.OPENAI_API_KEY?.trim());
+  const supabaseConfigured = isBackendSupabaseConfigured();
+
+  let supabaseConnected = false;
+  let supabaseDbLatencyMs: number | null = null;
+  let authServiceStatus: 'healthy' | 'degraded' | 'unconfigured' = supabaseConfigured
+    ? 'degraded'
+    : 'unconfigured';
+
+  const admin = getSupabaseAdmin();
+  if (admin) {
+    const dbStartNs = process.hrtime.bigint();
+    try {
+      const { error } = await admin.from('system_security_state').select('id').limit(1);
+      supabaseDbLatencyMs = Math.max(
+        1,
+        Math.round(Number(process.hrtime.bigint() - dbStartNs) / 1_000_000)
+      );
+      supabaseConnected = !error;
+      if (!error) {
+        authServiceStatus = 'healthy';
+      }
+      void recordTrafficEvent({
+        direction: 'outgoing',
+        method: 'GET',
+        endpoint: 'supabase://postgres/health_ping',
+        statusCode: error ? 500 : 200,
+        latencyMs: supabaseDbLatencyMs,
+        action: error ? 'error' : 'allowed',
+        serviceTarget: 'supabase_postgres',
+        persistToDb: false,
+      });
+    } catch {
+      supabaseDbLatencyMs = Math.max(
+        1,
+        Math.round(Number(process.hrtime.bigint() - dbStartNs) / 1_000_000)
+      );
+      supabaseConnected = false;
+      authServiceStatus = 'degraded';
+    }
+  }
 
   res.json({
     ok: true,
     service: 'Chakravyuh AI Security Gateway',
     timestamp: new Date().toISOString(),
-    supabaseConfigured: isBackendSupabaseConfigured(),
+    supabaseConfigured,
+    supabaseConnected,
+    supabaseDbLatencyMs,
+    authServiceStatus,
     aiEngineMode: groqConfigured || openAiConfigured ? 'hybrid_llm_assisted' : 'deterministic_rule_engine',
     groqConfigured,
+    openAiConfigured,
     emergencyLockdown: lockdown.emergency_lockdown,
+    firewallEnabled: secConfig.firewall_enabled,
+    idsEnabled: isIdsMonitoringEnabled(),
+    firewallRules: secConfig.firewall_rules,
+    rateLimitGeneral: secConfig.rate_limit_general,
+    rateLimitSensitive: secConfig.rate_limit_sensitive,
+    monitoringPipelineStatus: supabaseConnected
+      ? 'active_db_and_memory'
+      : 'active_memory_only',
+    lastEventCollectedAt: getLastEventCollectedAt(),
+    trafficTotals: {
+      totalIncoming: trafficSummary.totalIncoming,
+      totalOutgoing: trafficSummary.totalOutgoing,
+      failedRequests: trafficSummary.failedRequests,
+      blockedOrThrottledRequests: trafficSummary.blockedOrThrottledRequests,
+      avgLatencyMs: trafficSummary.avgLatencyMs,
+    },
     uptimeSeconds: Math.floor(process.uptime()),
   });
 });
@@ -663,6 +737,7 @@ apiRouter.post('/auth/password-recovery', async (req, res) => {
 
     if (!linkErr && linkData?.properties?.action_link) {
       try {
+        const mailStartNs = process.hrtime.bigint();
         const mailRes = await fetch('https://api.resend.com/emails', {
           method: 'POST',
           headers: {
@@ -675,6 +750,17 @@ apiRouter.post('/auth/password-recovery', async (req, res) => {
             subject: 'Chakravyuh AI — Password Recovery Request',
             html: `<p>A password recovery link was requested for your Chakravyuh AI account.</p><p><a href="${linkData.properties.action_link}">Reset Your Password</a></p><p>If you did not request this, ignore this email.</p>`,
           }),
+        });
+        const mailLatencyMs = Number(process.hrtime.bigint() - mailStartNs) / 1_000_000;
+        void recordTrafficEvent({
+          direction: 'outgoing',
+          method: 'POST',
+          endpoint: 'https://api.resend.com/emails',
+          statusCode: mailRes.status,
+          latencyMs: mailLatencyMs,
+          sourceIp,
+          action: mailRes.ok ? 'allowed' : 'error',
+          serviceTarget: 'resend_email',
         });
         if (mailRes.ok) {
           const { data: secRow } = await admin
@@ -1259,7 +1345,15 @@ apiRouter.post('/security/client-event', requireAuth, async (req: AuthenticatedR
   const allowed = new Set([
     'VAULT_MASTER_KEY_INITIALIZED',
     'VAULT_ITEM_ENCRYPTED',
+    'VAULT_ITEM_UPDATED',
     'VAULT_ITEM_DELETED',
+    'VAULT_FOLDER_CREATED',
+    'VAULT_FOLDER_RENAMED',
+    'VAULT_FOLDER_DELETED',
+    'VAULT_SECRET_REVEALED',
+    'VAULT_SECRET_COPIED',
+    'VAULT_ENCRYPTED_FILE_DOWNLOADED',
+    'VAULT_FILE_DECRYPTED',
     'PASSWORD_CHANGED',
     'APP_LOCK_PIN_UPDATED',
     'RECOVERY_CODES_GENERATED',
@@ -1287,6 +1381,20 @@ apiRouter.post('/security/client-event', requireAuth, async (req: AuthenticatedR
     return;
   }
   res.status(201).json({ ok: true });
+});
+
+apiRouter.post('/security/url-check', requireAuth, (req: AuthenticatedRequest, res) => {
+  const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+  if (!rawUrl || rawUrl.length > 1000) {
+    res.status(400).json({ error: 'Provide a URL up to 1000 characters to inspect.' });
+    return;
+  }
+  const result = analyzeUrlStaticSafety(rawUrl);
+  if (!result) {
+    res.status(400).json({ error: 'Unable to parse URL syntax. Include a valid domain or https:// URL.' });
+    return;
+  }
+  res.json(result);
 });
 
 apiRouter.post('/admin/login-event', requireAdmin, async (req: AuthenticatedRequest, res) => {
@@ -1485,6 +1593,126 @@ apiRouter.post('/admin/ids/analyze', requireAdmin, async (req: AuthenticatedRequ
   }
 });
 
+apiRouter.get('/admin/traffic', requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const limit = Number(req.query.limit) || 120;
+  try {
+    const snapshot = await getTrafficSnapshot(limit);
+    res.json(snapshot);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to read API traffic telemetry.' });
+  }
+});
+
+apiRouter.get('/admin/firewall/config', requireAdmin, async (_req: AuthenticatedRequest, res) => {
+  const config = await getSystemSecurityConfig();
+  res.json(config);
+});
+
+apiRouter.post('/admin/firewall/config', requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const admin = getSupabaseAdmin()!;
+  const body = (req.body || {}) as {
+    firewall_enabled?: boolean;
+    ids_enabled?: boolean;
+    firewall_rules?: Partial<FirewallRulesConfig>;
+    rate_limit_general?: number;
+    rate_limit_sensitive?: number;
+  };
+
+  const updated = setMemorySecurityConfig({
+    firewall_enabled: body.firewall_enabled,
+    ids_enabled: body.ids_enabled,
+    firewall_rules: body.firewall_rules as FirewallRulesConfig | undefined,
+    rate_limit_general: body.rate_limit_general,
+    rate_limit_sensitive: body.rate_limit_sensitive,
+  });
+
+  const nowIso = new Date().toISOString();
+  let persistedToDb = false;
+  let dbWarning: string | null = null;
+
+  try {
+    const { error } = await admin.from('system_security_state').upsert({
+      id: 1,
+      firewall_enabled: updated.firewall_enabled,
+      ids_enabled: updated.ids_enabled,
+      firewall_rules: updated.firewall_rules,
+      rate_limit_general: updated.rate_limit_general,
+      rate_limit_sensitive: updated.rate_limit_sensitive,
+      updated_at: nowIso,
+    });
+    if (error) {
+      dbWarning = `Applied to active gateway memory; DB persistence skipped (${error.message}). Apply migration 006 for persistent storage across restarts.`;
+    } else {
+      persistedToDb = true;
+    }
+  } catch (err) {
+    dbWarning = `Applied to active gateway memory; DB persistence skipped (${err instanceof Error ? err.message : 'unknown'}).`;
+  }
+
+  await admin.from('admin_audit_logs').insert({
+    admin_id: req.authUser!.id,
+    admin_email: req.authUser!.email,
+    action: 'FIREWALL_CONFIG_UPDATED',
+    details: `Firewall=${updated.firewall_enabled ? 'ON' : 'OFF'}, IDS=${updated.ids_enabled ? 'ON' : 'OFF'}, RateLimit=${updated.rate_limit_general}/${updated.rate_limit_sensitive} req/min.`,
+  });
+
+  const { data: secRow } = await admin
+    .from('security_events')
+    .insert({
+      user_id: req.authUser!.id,
+      layer: 'firewall',
+      event_type: 'FIREWALL_RULES_UPDATED',
+      status: updated.firewall_enabled ? 'success' : 'warning',
+      severity: updated.firewall_enabled ? 'low' : 'high',
+      actor: req.authUser!.email,
+      details: `Updated gateway configuration: Firewall ${updated.firewall_enabled ? 'enabled' : 'disabled'}, IDS ${updated.ids_enabled ? 'enabled' : 'disabled'}.`,
+      ip_address: extractClientIp(req),
+    })
+    .select('*')
+    .single();
+
+  if (secRow) {
+    realtimeBus.emitAdminEvent('security_event', secRow as Record<string, unknown>);
+  }
+  realtimeBus.emitAdminEvent('security_config_updated', updated as unknown as Record<string, unknown>);
+
+  res.json({ ok: true, config: updated, persistedToDb, dbWarning });
+});
+
+apiRouter.post('/admin/ids/controlled-test', requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const admin = getSupabaseAdmin()!;
+  const sourceIp = extractClientIp(req);
+  const alert = await recordAndBroadcastIdsAlert({
+    userId: req.authUser!.id,
+    alertType: 'IDS_CONTROLLED_SELF_TEST',
+    severity: 'low',
+    sourceIp,
+    category: 'Controlled Diagnostic Test',
+    requestRef: 'POST /api/admin/ids/controlled-test',
+    description: `Administrator ${req.authUser!.email} ran a controlled diagnostic test of the Intelligent IDS telemetry & SSE pipeline. This is NOT an intrusion.`,
+    actionTaken: 'Diagnostic event emitted & recorded with is_test_event=true',
+    recommendedResponse: 'Confirm receipt in IDS Alerts and mark resolved.',
+    metadata: {
+      is_test_event: true,
+      triggered_by: req.authUser!.email,
+    },
+  });
+
+  if (!alert) {
+    res.status(500).json({ error: 'Unable to persist controlled IDS diagnostic event to database.' });
+    return;
+  }
+
+  await admin.from('admin_audit_logs').insert({
+    admin_id: req.authUser!.id,
+    admin_email: req.authUser!.email,
+    action: 'IDS_CONTROLLED_DIAGNOSTIC_TEST',
+    details: `Triggered tagged controlled IDS diagnostic self-test (${String(alert.id || '')}).`,
+  });
+
+  res.status(201).json({ ok: true, alert });
+});
+
 apiRouter.get('/admin/overview', requireAdmin, async (_req: AuthenticatedRequest, res) => {
   const admin = getSupabaseAdmin()!;
 
@@ -1498,7 +1726,9 @@ apiRouter.get('/admin/overview', requireAdmin, async (_req: AuthenticatedRequest
     auditLogsRes,
     securityEventsRes,
     lockdown,
+    secConfig,
     idsAnalysis,
+    trafficSummary,
   ] = await Promise.all([
     admin.from('profiles').select('*').order('created_at', { ascending: false }),
     admin.from('access_requests').select('*').order('created_at', { ascending: false }).limit(150),
@@ -1509,7 +1739,9 @@ apiRouter.get('/admin/overview', requireAdmin, async (_req: AuthenticatedRequest
     admin.from('admin_audit_logs').select('*').order('created_at', { ascending: false }).limit(100),
     admin.from('security_events').select('*').order('created_at', { ascending: false }).limit(120),
     getSystemLockdownState(),
+    getSystemSecurityConfig(),
     analyzeRealIdsTelemetry(24),
+    getTrafficSnapshot(120),
   ]);
 
   if (profilesRes.error) {
@@ -1534,7 +1766,9 @@ apiRouter.get('/admin/overview', requireAdmin, async (_req: AuthenticatedRequest
     auditLogs: auditLogsRes.data || [],
     securityEvents: securityEventsRes.data || [],
     systemLockdown: lockdown,
+    systemSecurityConfig: secConfig,
     idsAnalysis,
+    trafficSummary,
   });
 });
 
