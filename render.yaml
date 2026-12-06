@@ -15,13 +15,21 @@ services:
         sync: false
       - key: CORS_ORIGIN
         sync: false
-      - key: OPENAI_API_KEY
+      - key: AI_PRIMARY_PROVIDER
         sync: false
-      - key: OPENAI_MODEL
+      - key: AI_FALLBACK_PROVIDERS
         sync: false
       - key: GROQ_API_KEY
         sync: false
       - key: GROQ_MODEL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_MODEL
         sync: false
       - key: SUPABASE_ANON_KEY
         sync: false

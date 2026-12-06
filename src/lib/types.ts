@@ -22,6 +22,11 @@ export interface UserProfile {
   vault_verifier_iv: string | null;
   recovery_code_hash?: string | null;
   recovery_code_salt?: string | null;
+  deleted_at?: string | null;
+  deleted_by?: string | null;
+  added_by_admin_id?: string | null;
+  role_granted_by?: string | null;
+  role_granted_at?: string | null;
   created_at: string;
   approved_at: string | null;
   revoked_at: string | null;
@@ -30,6 +35,7 @@ export interface UserProfile {
 export interface UserSettingsRecord {
   user_id: string;
   theme: ThemePreference;
+  admin_theme?: ThemePreference;
   security_notifications: boolean;
   voice_assistant_enabled: boolean;
   assistant_language?: string;
@@ -239,10 +245,122 @@ export interface RiskFactor {
   detail: string;
 }
 
+export type AiProviderName = 'groq' | 'gemini' | 'openai';
+
+export interface AiProviderHealthStatus {
+  provider: AiProviderName;
+  configured: boolean;
+  model: string;
+  priorityOrder: number;
+  healthy: boolean;
+  lastCheckedAt: string | null;
+  lastSuccessAt: string | null;
+  lastErrorAt: string | null;
+  lastErrorMessage: string | null;
+  lastLatencyMs: number | null;
+  totalRequests: number;
+  totalFailures: number;
+}
+
+export interface SystemErrorRecord {
+  id: string;
+  source: 'backend' | 'database' | 'auth' | 'ai_provider' | 'storage' | 'frontend';
+  severity: 'warning' | 'error' | 'critical';
+  endpoint: string | null;
+  error_code: string | null;
+  message: string;
+  context: Record<string, unknown>;
+  created_at: string;
+}
+
+export type AiActionType =
+  | 'update_user_status'
+  | 'update_user_role'
+  | 'block_ip'
+  | 'unblock_ip'
+  | 'update_firewall_config'
+  | 'toggle_lockdown'
+  | 'resolve_ids_alert';
+
+export interface AiActionProposalRecord {
+  id: string;
+  admin_id: string | null;
+  action_type: AiActionType;
+  target_id: string | null;
+  target_label: string;
+  proposed_payload: Record<string, unknown>;
+  purpose: string;
+  impact_summary: string;
+  status: 'pending' | 'approved' | 'rejected' | 'executed' | 'failed' | 'expired';
+  decision_by: string | null;
+  decision_at: string | null;
+  execution_result: string | null;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface IntelligentReportSection {
+  id: number;
+  key: string;
+  title: string;
+  status: 'healthy' | 'attention' | 'critical' | 'unavailable';
+  summary: string;
+  details: string[];
+}
+
+export interface IntelligentReportFinding {
+  id: string;
+  severity: 'critical' | 'high' | 'medium' | 'low' | 'informational';
+  title: string;
+  affectedComponent: string;
+  evidence: string;
+  timestamp: string;
+  confidence: 'high' | 'medium' | 'low';
+  recommendation: string;
+}
+
+export interface IntelligentSystemReport {
+  reportId: string;
+  generatedAt: string;
+  generatedBy: string;
+  windowHours: number;
+  aiAvailable: boolean;
+  engineMode: AiProviderName | 'deterministic_baseline';
+  modelUsed: string;
+  aiError: string | null;
+  overallStatus: 'healthy' | 'elevated' | 'high_risk' | 'critical';
+  executiveSummary: string;
+  spokenSummary: string;
+  sections: IntelligentReportSection[];
+  findings: IntelligentReportFinding[];
+  proposedActions: AiActionProposalRecord[];
+  unavailableSources: string[];
+  providerHealthSnapshot: AiProviderHealthStatus[];
+}
+
+export interface AlbumPhotoRecord {
+  id: string;
+  user_id: string;
+  storage_path: string;
+  file_name: string;
+  caption: string | null;
+  mime_type: 'image/jpeg' | 'image/png' | 'image/webp';
+  size_bytes: number;
+  width: number | null;
+  height: number | null;
+  created_at: string;
+  updated_at?: string;
+  signed_url: string | null;
+}
+
 export interface RiskAssessment {
   riskScore: number;
   riskLevel: RiskLevel;
-  engineType: 'deterministic_rule_engine' | 'hybrid_llm_assisted';
+  engineType: 'deterministic_rule_engine' | 'hybrid_llm_assisted' | 'multi_provider_llm';
+  aiAvailable?: boolean;
+  provider?: AiProviderName | 'none';
+  modelUsed?: string | null;
+  aiError?: string | null;
   factors: RiskFactor[];
   recommendations: string[];
   summary: string;
@@ -275,9 +393,13 @@ export interface HealthStatus {
   supabaseConnected?: boolean;
   supabaseDbLatencyMs?: number | null;
   authServiceStatus?: 'healthy' | 'degraded' | 'unconfigured';
-  aiEngineMode: 'deterministic_rule_engine' | 'hybrid_llm_assisted';
+  aiEngineMode: 'deterministic_rule_engine' | 'hybrid_llm_assisted' | 'multi_provider_llm';
   groqConfigured?: boolean;
+  geminiConfigured?: boolean;
   openAiConfigured?: boolean;
+  aiProviders?: AiProviderHealthStatus[];
+  recentErrorCount?: number;
+  storageBucket?: string;
   emergencyLockdown?: boolean;
   firewallEnabled?: boolean;
   idsEnabled?: boolean;
@@ -350,8 +472,10 @@ export interface AdminIdsAnalysisResult {
   snapshot: RealIdsAnalysisSnapshot;
   summary: string;
   recommendations: string[];
-  engineMode: 'groq_llm' | 'openai_llm' | 'deterministic_rule_engine';
+  aiAvailable?: boolean;
+  engineMode: AiProviderName | 'deterministic_baseline' | 'groq_llm' | 'openai_llm' | 'deterministic_rule_engine';
   modelUsed: string;
+  aiError?: string | null;
 }
 
 export interface UrlSafetyAnalysis {

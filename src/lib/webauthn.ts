@@ -41,7 +41,10 @@ export function detectDeviceLabel(): string {
   return 'Browser Platform Passkey';
 }
 
-export async function registerServerVerifiedPasskey(customLabel?: string): Promise<{
+export async function registerServerVerifiedPasskey(
+  customLabel?: string,
+  stepUpToken?: string
+): Promise<{
   credentialId: string;
   deviceLabel: string;
 }> {
@@ -55,7 +58,10 @@ export async function registerServerVerifiedPasskey(customLabel?: string): Promi
     challenge: string;
     rp: { name: string; id: string };
     user: { id: string; name: string; displayName: string };
-  }>('/api/webauthn/register/options', { method: 'POST' });
+  }>('/api/webauthn/register/options', {
+    method: 'POST',
+    body: JSON.stringify({ stepUpToken }),
+  });
 
   if (!optionsRes.ok || !optionsRes.data) {
     throw new Error(optionsRes.error || 'Unable to start server-side WebAuthn registration.');
@@ -111,6 +117,7 @@ export async function registerServerVerifiedPasskey(customLabel?: string): Promi
         publicKeySpki: bufferToBase64Url(spkiBuffer),
         deviceLabel,
         transports: response.getTransports ? response.getTransports() : ['internal'],
+        stepUpToken,
       }),
     }
   );
@@ -128,6 +135,7 @@ export async function registerServerVerifiedPasskey(customLabel?: string): Promi
 export async function verifyServerPasskeyAssertion(options: { adminOnly?: boolean } = {}): Promise<{
   verified: boolean;
   deviceLabel: string;
+  stepUpToken?: string;
 }> {
   const optionsRes = await apiRequest<{
     challengeId: string;
@@ -163,20 +171,22 @@ export async function verifyServerPasskeyAssertion(options: { adminOnly?: boolea
   }
 
   const response = assertion.response as AuthenticatorAssertionResponse;
-  const verifyRes = await apiRequest<{ ok: boolean; verified: boolean; deviceLabel: string }>(
-    '/api/webauthn/auth/verify',
-    {
-      method: 'POST',
-      body: JSON.stringify({
-        challengeId,
-        credentialId: assertion.id,
-        clientDataJSON: bufferToBase64Url(response.clientDataJSON),
-        authenticatorData: bufferToBase64Url(response.authenticatorData),
-        signature: bufferToBase64Url(response.signature),
-        adminOnly: Boolean(options.adminOnly),
-      }),
-    }
-  );
+  const verifyRes = await apiRequest<{
+    ok: boolean;
+    verified: boolean;
+    deviceLabel: string;
+    stepUpToken?: string;
+  }>('/api/webauthn/auth/verify', {
+    method: 'POST',
+    body: JSON.stringify({
+      challengeId,
+      credentialId: assertion.id,
+      clientDataJSON: bufferToBase64Url(response.clientDataJSON),
+      authenticatorData: bufferToBase64Url(response.authenticatorData),
+      signature: bufferToBase64Url(response.signature),
+      adminOnly: Boolean(options.adminOnly),
+    }),
+  });
 
   if (!verifyRes.ok || !verifyRes.data?.verified) {
     throw new Error(verifyRes.error || 'Cryptographic biometric verification failed.');
@@ -185,5 +195,6 @@ export async function verifyServerPasskeyAssertion(options: { adminOnly?: boolea
   return {
     verified: true,
     deviceLabel: verifyRes.data.deviceLabel,
+    stepUpToken: verifyRes.data.stepUpToken,
   };
 }

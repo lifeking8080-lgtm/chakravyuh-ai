@@ -6,6 +6,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import { firewallMiddleware } from './middleware/firewall.js';
 import { apiRouter } from './routes/api.js';
+import { recordSystemError } from './services/errorMonitor.js';
 
 export const app = express();
 
@@ -41,6 +42,7 @@ app.use(
     maxAge: 600,
   })
 );
+app.use('/api/album/upload', express.json({ limit: '16mb' }));
 app.use(express.json({ limit: '5mb' }));
 
 app.use('/api', firewallMiddleware, apiRouter);
@@ -48,7 +50,7 @@ app.use('/api', firewallMiddleware, apiRouter);
 const port = Number(process.env.PORT || 3000);
 
 function registerErrorHandler() {
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof SyntaxError && 'body' in err) {
       res.status(400).json({ error: 'Malformed JSON request body.' });
       return;
@@ -58,6 +60,13 @@ function registerErrorHandler() {
       res.status(403).json({ error: message });
       return;
     }
+    void recordSystemError({
+      source: 'backend',
+      severity: 'error',
+      endpoint: req.originalUrl || req.url,
+      errorCode: 'UNHANDLED_EXPRESS_ERROR',
+      message,
+    });
     res.status(500).json({
       error: process.env.NODE_ENV === 'production' ? 'Internal security gateway error.' : message,
     });

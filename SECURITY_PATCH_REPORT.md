@@ -1,4 +1,33 @@
-# Chakravyuh AI v2.4.0 — Security & Architecture Upgrade Report
+# Chakravyuh AI v2.5.0 — Security & Architecture Upgrade Report
+
+## Upgrades implemented in v2.5.0
+
+- **Generative Multi-Provider AI Engine (`server/services/aiProvider.ts`, `server/services/aiIntelligence.ts`, `SecurityAssistant.tsx`, `AdminDashboard.tsx`)**:
+  - Replaced template/predefined Q&A dependency with a context-grounded generative AI engine supporting configurable priority & fallback routing (`AI_PRIMARY_PROVIDER` / `AI_FALLBACK_PROVIDERS`: **Groq** `llama-3.3-70b-versatile` → **Gemini** `gemini-4-hydrogen` via `@google/genai` → **OpenAI** `gpt-4o-mini`).
+  - Added timeouts, exponential backoff retries on `429`/`5xx`, `ai_usage_logs` persistence, live provider health telemetry, and honest error banners when no provider key is configured or all providers fail.
+- **Admin AI Security Analyst, 15-Section Intelligent Audit & Action Gate (`aiIntelligence.ts`, `api.ts`, `AdminDashboard.tsx`, `007_full_production_upgrade.sql`)**:
+  - Added **Run AI Intelligent** (`POST /api/admin/ai/intelligent-report`) producing a 15-section structured system audit report across live traffic, errors, firewall/IDS incidents, auth, AI usage, and storage health, with browser `window.speechSynthesis` Voice Report playback (executive & full read-aloud, pause/resume, replay, stop).
+  - Added confirmation-gated **AI Action Proposals** (`ai_action_proposals`): AI proposals never auto-execute and require explicit administrator confirmation showing action, target, purpose, and impact.
+- **User Lifecycle Governance & Hardened Step-Up (`AdminDashboard.tsx`, `AdminAuth.tsx`, `stepUpService.ts`, `webauthn.ts`, `api.ts`, `007_full_production_upgrade.sql`)**:
+  - Added Admin **+ Add Authorized User** (`POST /api/admin/users/create`), role promotion/demotion (`user` ↔ `admin`), soft delete (`deleted_at`) & restore, and username-confirmed permanent deletion.
+  - Added server-verified step-up authentication (`POST /api/auth/verify-pin`, `POST /api/auth/verify-recovery-code`, single-use `stepUpToken`) protecting multi-device WebAuthn passkey enrollment.
+- **Real-Time Error Capture & Independent Themes (`errorMonitor.ts`, `App.tsx`, `AdminDashboard.tsx`)**:
+  - Added persistent `application_error_logs` capture across backend, DB, auth, AI providers, and storage alongside SSE streaming (`system_error`, `ai_proposal_updated`, `user_updated`).
+  - Separated User/Landing theme (`chakravyuh_theme`) and Admin Portal theme (`chakravyuh_admin_theme` + `user_settings.admin_theme` via `POST /api/admin/preferences/theme`).
+- **Owner-Only Private Photo Album (`PhotoAlbum.tsx`, `photoValidator.ts`, `UserDashboard.tsx`, `007_full_production_upgrade.sql`)**:
+  - Preserved all 5 existing User Portal tabs (`Dashboard`, `My Digital Vault`, `Security`, `Notifications`, `Settings`) and added dedicated **`Album`** tab backed by `album_photos` and private Supabase Storage bucket `user-albums`.
+  - Enforces strict server-side magic-byte validation (`JPG`/`JPEG`/`PNG`/`WebP`, `<= 10 MB`), firewall exemption for binary `dataBase64` while still scanning `fileName`/`caption`, XHR real-time upload progress bar, fullscreen lightbox, owner-signed downloads, delete confirmation, and strict owner-only isolation (zero admin visibility, never sent to AI).
+
+## Verification status (v2.5.0)
+
+- **Passed**:
+  - `tsc --noEmit` (`npm run lint`) passed with zero TypeScript errors.
+  - `vite build` (`compile_applet`) production bundle succeeded.
+  - Live HTTP Express gateway checks on `http://localhost:3000`: `GET /` (200 HTML), `GET /api/health` (200 JSON with 3 `aiProviders`, `storageBucket: "user-albums"`, `firewallEnabled: true`, `emergencyLockdown: false`), unauthenticated `401` auth rejection across `/api/album`, `/api/admin/overview`, `/api/admin/ai/intelligent-report`, `/api/admin/ai/proposals`, `/api/admin/users/create`, `/api/ai/assistant`, SQLi `403` block, and `/api/album/upload` `dataBase64` pixel-payload exemption (`401` unauthenticated) while `<script>` in `caption` returned `403`.
+  - Programmatic `tsx` verification: `photoValidator` magic-byte allow/reject checks (`JPEG`/`PNG`/`WebP` pass; SVG/EXE/MIME-mismatch reject), `stepUpService` PBKDF2 SHA-256 recovery-code hash & single-use replay rejection + single-use `stepUpToken` consumption, and `aiProvider` unconfigured error handling, `429 -> 200` retry on mock HTTP server, and primary-to-fallback failover (`groq` `502` → `openai` `200`).
+- **Failed**: None among executed build, typecheck, gateway, and service tests.
+- **Not Tested (Requires external SaaS credentials not configured in local sandbox)**:
+  - Live Supabase PostgreSQL migration `007` execution, live Supabase Auth/Storage uploads to `user-albums`, multi-user RLS isolation across live sessions, and live external Groq/Gemini/OpenAI API completions.
 
 ## Upgrades implemented in v2.4.0
 

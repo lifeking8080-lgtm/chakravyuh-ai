@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Loader2, Shield, KeyRound, CheckCircle2, AlertCircle } from 'lucide-react';
-import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { supabase, isSupabaseConfigured, apiRequest } from '@/lib/supabase';
 import { LandingPage } from './components/LandingPage';
 import { UserAuth } from './components/UserAuth';
 import { AdminAuth } from './components/AdminAuth';
@@ -16,6 +16,10 @@ export default function App() {
     const saved = localStorage.getItem('chakravyuh_theme');
     return saved === 'light' || saved === 'dark' || saved === 'system' ? saved : 'dark';
   });
+  const [adminThemePreference, setAdminThemePreference] = useState<ThemePreference>(() => {
+    const saved = localStorage.getItem('chakravyuh_admin_theme');
+    return saved === 'light' || saved === 'dark' || saved === 'system' ? saved : 'dark';
+  });
 
   // Password recovery state (when user arrives from Supabase recovery email link)
   const [recoveryPassword, setRecoveryPassword] = useState('');
@@ -25,10 +29,15 @@ export default function App() {
 
   useEffect(() => {
     localStorage.setItem('chakravyuh_theme', themePreference);
+    localStorage.setItem('chakravyuh_admin_theme', adminThemePreference);
+    const activePref =
+      view === 'admin-dashboard' || view === 'admin-auth'
+        ? adminThemePreference
+        : themePreference;
     const root = document.documentElement;
     const applyDark =
-      themePreference === 'dark' ||
-      (themePreference === 'system' &&
+      activePref === 'dark' ||
+      (activePref === 'system' &&
         window.matchMedia('(prefers-color-scheme: dark)').matches);
 
     if (applyDark) {
@@ -36,7 +45,7 @@ export default function App() {
     } else {
       root.classList.remove('dark');
     }
-  }, [themePreference]);
+  }, [themePreference, adminThemePreference, view]);
 
   useEffect(() => {
     let active = true;
@@ -84,7 +93,7 @@ export default function App() {
 
         const [{ data: prof }, { data: settings }] = await Promise.all([
           supabase.from('profiles').select('*').eq('id', user.id).single(),
-          supabase.from('user_settings').select('theme').eq('user_id', user.id).maybeSingle(),
+          supabase.from('user_settings').select('theme, admin_theme').eq('user_id', user.id).maybeSingle(),
         ]);
 
         if (settings?.theme && active) {
@@ -93,10 +102,16 @@ export default function App() {
             setThemePreference(t);
           }
         }
+        if ((settings as { admin_theme?: ThemePreference } | null)?.admin_theme && active) {
+          const at = (settings as { admin_theme?: ThemePreference }).admin_theme;
+          if (at === 'light' || at === 'dark' || at === 'system') {
+            setAdminThemePreference(at);
+          }
+        }
 
         if (prof && active) {
           const typed = prof as UserProfile;
-          if (typed.status === 'approved') {
+          if (typed.status === 'approved' && !typed.deleted_at) {
             setProfile(typed);
             setView(typed.role === 'admin' ? 'admin-dashboard' : 'user-dashboard');
           } else {
@@ -131,6 +146,16 @@ export default function App() {
       await supabase
         .from('user_settings')
         .upsert({ user_id: profile.id, theme: nextTheme }, { onConflict: 'user_id' });
+    }
+  };
+
+  const handleChangeAdminTheme = async (nextTheme: ThemePreference) => {
+    setAdminThemePreference(nextTheme);
+    if (profile) {
+      await apiRequest('/api/admin/preferences/theme', {
+        method: 'POST',
+        body: JSON.stringify({ adminTheme: nextTheme }),
+      });
     }
   };
 
@@ -261,7 +286,14 @@ export default function App() {
   }
 
   if (view === 'admin-dashboard' && profile && profile.role === 'admin' && profile.status === 'approved') {
-    return <AdminDashboard adminProfile={profile} onSignOut={handleSignOut} />;
+    return (
+      <AdminDashboard
+        adminProfile={profile}
+        themePreference={adminThemePreference}
+        onChangeTheme={handleChangeAdminTheme}
+        onSignOut={handleSignOut}
+      />
+    );
   }
 
   if (view === 'user-auth') {

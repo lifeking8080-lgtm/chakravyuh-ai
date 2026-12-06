@@ -532,6 +532,8 @@ export async function firewallMiddleware(req: Request, res: Response, next: Next
     delete clone.authenticatorData;
     delete clone.signature;
     delete clone.password;
+    delete clone.dataBase64;
+    delete clone.fileData;
     return JSON.stringify(clone);
   })();
 

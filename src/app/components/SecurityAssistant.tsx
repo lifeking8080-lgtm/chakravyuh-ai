@@ -10,6 +10,7 @@ import {
   Loader2,
   Trash2,
   ShieldCheck,
+  AlertTriangle,
 } from 'lucide-react';
 import { apiRequest } from '@/lib/supabase';
 import { generateAssistantReply } from '@/lib/securityEngine';
@@ -98,6 +99,11 @@ export function SecurityAssistant(props: SecurityAssistantProps) {
   const [sending, setSending] = useState(false);
   const [listening, setListening] = useState(false);
   const [voiceError, setVoiceError] = useState('');
+  const [aiStatusNotice, setAiStatusNotice] = useState<{
+    available: boolean;
+    providerLabel: string;
+    error: string | null;
+  } | null>(null);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -145,8 +151,10 @@ export function SecurityAssistant(props: SecurityAssistantProps) {
 
       const res = await apiRequest<{
         reply: string;
-        engineMode: 'groq_llm' | 'openai_llm' | 'deterministic_rule_engine';
+        aiAvailable?: boolean;
+        engineMode: 'groq' | 'gemini' | 'openai' | 'deterministic_baseline' | 'groq_llm' | 'openai_llm' | 'deterministic_rule_engine';
         modelUsed: string;
+        aiError?: string | null;
       }>('/api/ai/assistant', {
         method: 'POST',
         body: JSON.stringify({
@@ -157,17 +165,33 @@ export function SecurityAssistant(props: SecurityAssistantProps) {
       });
 
       let replyText = '';
-      let engineLabel = 'Deterministic Engine';
+      let engineLabel = 'Non-LLM Baseline Telemetry';
 
       if (res.ok && res.data?.reply) {
         replyText = res.data.reply;
-        engineLabel =
-          res.data.engineMode === 'groq_llm'
-            ? `Groq AI (${res.data.modelUsed})`
-            : res.data.engineMode === 'openai_llm'
-            ? `OpenAI (${res.data.modelUsed})`
-            : 'Telemetry Rule Engine';
+        const mode = res.data.engineMode;
+        const available = res.data.aiAvailable ?? (mode !== 'deterministic_baseline' && mode !== 'deterministic_rule_engine');
+        if (mode === 'groq' || mode === 'groq_llm') {
+          engineLabel = `Groq AI (${res.data.modelUsed})`;
+        } else if (mode === 'gemini') {
+          engineLabel = `Gemini AI (${res.data.modelUsed})`;
+        } else if (mode === 'openai' || mode === 'openai_llm') {
+          engineLabel = `OpenAI (${res.data.modelUsed})`;
+        } else {
+          engineLabel = 'Non-LLM Baseline Telemetry';
+        }
+        setAiStatusNotice({
+          available,
+          providerLabel: engineLabel,
+          error: res.data.aiError || null,
+        });
       } else {
+        engineLabel = 'Browser Fallback (Gateway Offline)';
+        setAiStatusNotice({
+          available: false,
+          providerLabel: engineLabel,
+          error: res.error || 'Security Gateway unreachable — displaying client-side telemetry only.',
+        });
         replyText = generateAssistantReply(q, {
           profile: props.profile,
           risk: props.risk,
@@ -308,13 +332,36 @@ export function SecurityAssistant(props: SecurityAssistantProps) {
         </div>
       </div>
 
-      <div className="mt-2 px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 flex items-center gap-2">
-        <ShieldCheck className="w-3.5 h-3.5 text-cyan-500 shrink-0" />
-        <span>
-          Distinguishes <strong>Verified Facts</strong>, <strong>Suspicious Indicators</strong>, and{' '}
-          <strong>Recommended Actions</strong>. Uses only your authorized telemetry.
-        </span>
+      <div className="mt-2 px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <ShieldCheck className="w-3.5 h-3.5 text-cyan-500 shrink-0" />
+          <span>
+            Distinguishes <strong>Verified Facts</strong>, <strong>Suspicious Indicators</strong>, and{' '}
+            <strong>Recommended Actions</strong>. Uses only your authorized telemetry.
+          </span>
+        </div>
+        {aiStatusNotice && (
+          <span
+            className={`px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${
+              aiStatusNotice.available
+                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+            }`}
+          >
+            {aiStatusNotice.providerLabel}
+          </span>
+        )}
       </div>
+
+      {aiStatusNotice && !aiStatusNotice.available && (
+        <div className="mt-2 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-200 text-xs flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+          <div>
+            <strong>AI Generative Engine Unavailable:</strong>{' '}
+            {aiStatusNotice.error || 'Configured LLM provider did not respond.'} Showing factual baseline telemetry only.
+          </div>
+        </div>
+      )}
 
       {voiceError && (
         <div className="mt-2 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-800 dark:text-amber-200 text-xs">

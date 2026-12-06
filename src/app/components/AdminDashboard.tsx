@@ -34,6 +34,19 @@ import {
   FlaskConical,
   Database,
   Server,
+  Sun,
+  Moon,
+  Monitor,
+  Volume2,
+  Pause,
+  Play,
+  Square,
+  RotateCcw,
+  UserPlus,
+  ArrowUpDown,
+  RotateCw,
+  Check,
+  XCircle,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -72,10 +85,18 @@ import type {
   HealthStatus,
   RealIdsAnalysisSnapshot,
   AdminIdsAnalysisResult,
+  ThemePreference,
+  AiProviderHealthStatus,
+  SystemErrorRecord,
+  AiActionProposalRecord,
+  IntelligentSystemReport,
+  IntelligentReportFinding,
 } from '@/lib/types';
 
 interface AdminDashboardProps {
   adminProfile: UserProfile;
+  themePreference: ThemePreference;
+  onChangeTheme: (t: ThemePreference) => void;
   onSignOut: () => Promise<void>;
 }
 
@@ -95,6 +116,9 @@ interface AdminChatMessage {
   role: 'user' | 'assistant';
   content: string;
   engine?: string;
+  aiAvailable?: boolean;
+  aiError?: string | null;
+  proposedActions?: AiActionProposalRecord[];
   timestamp: string;
 }
 
@@ -128,7 +152,12 @@ const TelemetryBarChart = memo(function TelemetryBarChart({
   );
 });
 
-export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: AdminDashboardProps) {
+export function AdminDashboard({
+  adminProfile: initialProfile,
+  themePreference,
+  onChangeTheme,
+  onSignOut,
+}: AdminDashboardProps) {
   const [adminProfile, setAdminProfile] = useState<UserProfile>(initialProfile);
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [loading, setLoading] = useState(true);
@@ -174,10 +203,20 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
   });
   const [trafficSummary, setTrafficSummary] = useState<TrafficSummarySnapshot | null>(null);
   const [healthStatus, setHealthStatus] = useState<HealthStatus | null>(null);
+  const [aiProviders, setAiProviders] = useState<AiProviderHealthStatus[]>([]);
+  const [aiProposals, setAiProposals] = useState<AiActionProposalRecord[]>([]);
+  const [recentErrors, setRecentErrors] = useState<SystemErrorRecord[]>([]);
+  const [errorSummary, setErrorSummary] = useState<{
+    lastHourCount: number;
+    criticalLastHour: number;
+    bySourceLastHour: Record<string, number>;
+  } | null>(null);
 
   // Filters & Forms
   const [userSearch, setUserSearch] = useState('');
-  const [userStatusFilter, setUserStatusFilter] = useState<'all' | 'pending' | 'approved' | 'restricted'>('all');
+  const [userStatusFilter, setUserStatusFilter] = useState<
+    'all' | 'pending' | 'approved' | 'restricted' | 'soft_deleted'
+  >('all');
   const [trafficDirectionFilter, setTrafficDirectionFilter] = useState<'all' | 'incoming' | 'outgoing'>('all');
   const [trafficActionFilter, setTrafficActionFilter] = useState<'all' | 'allowed' | 'blocked' | 'throttled' | 'error'>('all');
   const [idsAlertFilter, setIdsAlertFilter] = useState<'all' | 'open' | 'confirmed_incident' | 'suspicious_activity' | 'test'>('all');
@@ -195,25 +234,60 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
   const [lockdownTargetState, setLockdownTargetState] = useState<boolean>(false);
   const [lockdownReasonInput, setLockdownReasonInput] = useState('');
 
-  // Admin AI Assistant
+  // Add Authorized User Modal & Permanent Delete Modal
+  const [createUserOpen, setCreateUserOpen] = useState(false);
+  const [newUserUsername, setNewUserUsername] = useState('');
+  const [newUserEmail, setNewUserEmail] = useState('');
+  const [newUserPassword, setNewUserPassword] = useState('');
+  const [newUserRole, setNewUserRole] = useState<'user' | 'admin'>('user');
+  const [newUserStatus, setNewUserStatus] = useState<'approved' | 'pending'>('approved');
+  const [permDeleteTarget, setPermDeleteTarget] = useState<UserProfile | null>(null);
+  const [permDeleteConfirmText, setPermDeleteConfirmText] = useState('');
+
+  // Admin AI Assistant + Run AI Intelligent 15-Section Audit + Voice Reporting + Confirmation Gate
   const [aiMessages, setAiMessages] = useState<AdminChatMessage[]>([
     {
       id: 'admin-ai-welcome',
       role: 'assistant',
       content:
-        'Chakravyuh Admin Security Analyst active. I can triage open IDS alerts, distinguish confirmed threats from potential anomalies, analyze blocked firewall patterns, review pending user approvals, or advise on Emergency Lockdown posture without ever accessing user vault secrets.',
+        'Chakravyuh Admin Security Analyst active. Ask multi-turn questions about live IDS alerts, blocked IPs, system errors, AI provider health, or user approvals—or run the complete 15-section "Run AI Intelligent" audit. Any sensitive remediation will always ask for your explicit confirmation first.',
       timestamp: new Date().toLocaleTimeString(),
     },
   ]);
   const [aiInput, setAiInput] = useState('');
   const [aiBusy, setAiBusy] = useState(false);
+  const [intelligentReport, setIntelligentReport] = useState<IntelligentSystemReport | null>(null);
+  const [intelligentWindowHours, setIntelligentWindowHours] = useState<number>(24);
+  const [runningIntelligent, setRunningIntelligent] = useState(false);
+  const [findingSeverityFilter, setFindingSeverityFilter] = useState<
+    'all' | IntelligentReportFinding['severity']
+  >('all');
+  const [speechState, setSpeechState] = useState<'idle' | 'speaking' | 'paused'>('idle');
+  const [speechMode, setSpeechMode] = useState<'executive' | 'full'>('executive');
+  const [confirmProposalTarget, setConfirmProposalTarget] = useState<AiActionProposalRecord | null>(null);
 
-  // Owner Passkey & PIN Management
+  // Owner Passkey & PIN / Step-Up Management
   const [platformSupported, setPlatformSupported] = useState<boolean | null>(null);
   const [passkeyLabel, setPasskeyLabel] = useState('Owner Admin Biometric Passkey');
   const [currentPin, setCurrentPin] = useState('');
   const [newPin, setNewPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
+  const [cachedStepUpToken, setCachedStepUpToken] = useState<string | null>(null);
+  const [stepUpModalOpen, setStepUpModalOpen] = useState(false);
+  const [stepUpInput, setStepUpInput] = useState('');
+  const [stepUpMode, setStepUpMode] = useState<'pin' | 'recovery'>('pin');
+  const [stepUpError, setStepUpError] = useState('');
+
+  const speechSupported =
+    typeof window !== 'undefined' && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined';
+
+  useEffect(() => {
+    return () => {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
 
   const loadGovernanceData = useCallback(
     async (options?: { silent?: boolean }) => {
@@ -235,10 +309,18 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
             loginHistory: LoginHistoryRecord[];
             auditLogs: AdminAuditLogRecord[];
             securityEvents: SecurityEventRecord[];
+            aiProposals?: AiActionProposalRecord[];
             systemLockdown: SystemSecurityState;
             systemSecurityConfig?: SystemSecurityConfig;
             idsAnalysis?: RealIdsAnalysisSnapshot;
             trafficSummary?: TrafficSummarySnapshot;
+            aiProviders?: AiProviderHealthStatus[];
+            errorSummary?: {
+              lastHourCount: number;
+              criticalLastHour: number;
+              bySourceLastHour: Record<string, number>;
+            };
+            recentErrors?: SystemErrorRecord[];
           }>('/api/admin/overview'),
           apiRequest<HealthStatus>('/api/health'),
           supabase
@@ -250,6 +332,9 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
 
         if (healthRes.ok && healthRes.data) {
           setHealthStatus(healthRes.data);
+          if (healthRes.data.aiProviders) {
+            setAiProviders(healthRes.data.aiProviders);
+          }
           if (!apiRes.ok || !apiRes.data?.systemSecurityConfig) {
             setSecurityConfig((prev) => ({
               firewall_enabled:
@@ -291,6 +376,18 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
           }
           if (apiRes.data.trafficSummary) {
             setTrafficSummary(apiRes.data.trafficSummary);
+          }
+          if (apiRes.data.aiProposals) {
+            setAiProposals(apiRes.data.aiProposals);
+          }
+          if (apiRes.data.aiProviders) {
+            setAiProviders(apiRes.data.aiProviders);
+          }
+          if (apiRes.data.errorSummary) {
+            setErrorSummary(apiRes.data.errorSummary);
+          }
+          if (apiRes.data.recentErrors) {
+            setRecentErrors(apiRes.data.recentErrors);
           }
           return;
         }
@@ -412,8 +509,31 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
           setRequests((prev) => upsertById(prev, payload as unknown as AccessRequestRecord));
           return;
         }
-        if (effectiveType === 'user_updated' && payload.profile) {
-          setUsers((prev) => upsertById(prev, payload.profile as unknown as UserProfile, 300));
+        if (effectiveType === 'user_updated') {
+          if (payload.action === 'deleted' && typeof payload.userId === 'string') {
+            setUsers((prev) => prev.filter((u) => u.id !== payload.userId));
+          } else if (payload.profile) {
+            setUsers((prev) => upsertById(prev, payload.profile as unknown as UserProfile, 300));
+          }
+          return;
+        }
+        if (effectiveType === 'system_error') {
+          const errRec = payload as unknown as SystemErrorRecord;
+          setRecentErrors((prev) => [errRec, ...prev].slice(0, 60));
+          setErrorSummary((prev) => ({
+            lastHourCount: (prev?.lastHourCount || 0) + 1,
+            criticalLastHour: (prev?.criticalLastHour || 0) + (errRec.severity === 'critical' ? 1 : 0),
+            bySourceLastHour: {
+              ...(prev?.bySourceLastHour || {}),
+              [errRec.source]: ((prev?.bySourceLastHour || {})[errRec.source] || 0) + 1,
+            },
+          }));
+          return;
+        }
+        if (effectiveType === 'ai_proposal_updated' && payload.proposal) {
+          setAiProposals((prev) =>
+            upsertById(prev, payload.proposal as unknown as AiActionProposalRecord, 80)
+          );
           return;
         }
         if (effectiveType === 'lockdown_updated') {
@@ -1042,28 +1162,53 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
     try {
       const res = await apiRequest<{
         reply: string;
-        engineMode: 'groq_llm' | 'openai_llm' | 'deterministic_rule_engine';
+        aiAvailable?: boolean;
+        engineMode:
+          | 'groq'
+          | 'gemini'
+          | 'openai'
+          | 'deterministic_baseline'
+          | 'groq_llm'
+          | 'openai_llm'
+          | 'deterministic_rule_engine';
         modelUsed: string;
+        aiError?: string | null;
+        proposedActions?: AiActionProposalRecord[];
       }>('/api/admin/ai-assistant', {
         method: 'POST',
         body: JSON.stringify({
           question: q,
-          history: nextHistory.slice(-6).map((m) => ({ role: m.role, content: m.content })),
+          history: nextHistory.slice(-8).map((m) => ({ role: m.role, content: m.content })),
         }),
       });
 
       const replyText =
         res.ok && res.data?.reply
           ? res.data.reply
-          : `Unable to reach backend Admin AI service (${res.error || 'offline'}). Current console metrics: ${pendingRequests.length} pending approvals, ${openAlerts.length} open IDS alerts, ${blockedIps.filter((b) => b.is_active).length} active blocked IPs.`;
+          : `Security Gateway unreachable (${res.error || 'offline'}). Non-LLM metrics: ${pendingRequests.length} pending approvals, ${openAlerts.length} open IDS alerts, ${blockedIps.filter((b) => b.is_active).length} active blocked IPs.`;
 
-      const engineLabel = res.ok && res.data
-        ? res.data.engineMode === 'groq_llm'
-          ? `Groq AI (${res.data.modelUsed})`
-          : res.data.engineMode === 'openai_llm'
-          ? `OpenAI (${res.data.modelUsed})`
-          : 'Deterministic Rule Engine'
-        : undefined;
+      const mode = res.data?.engineMode;
+      const engineLabel =
+        res.ok && res.data
+          ? mode === 'groq' || mode === 'groq_llm'
+            ? `Groq AI (${res.data.modelUsed})`
+            : mode === 'gemini'
+            ? `Gemini AI (${res.data.modelUsed})`
+            : mode === 'openai' || mode === 'openai_llm'
+            ? `OpenAI (${res.data.modelUsed})`
+            : 'Non-LLM Baseline Telemetry'
+          : 'Gateway Unreachable';
+
+      const queuedProposals = res.data?.proposedActions || [];
+      if (queuedProposals.length > 0) {
+        setAiProposals((prev) => {
+          let next = [...prev];
+          for (const p of queuedProposals) {
+            next = upsertById(next, p, 80);
+          }
+          return next;
+        });
+      }
 
       setAiMessages((prev) => [
         ...prev,
@@ -1072,6 +1217,9 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
           role: 'assistant',
           content: replyText,
           engine: engineLabel,
+          aiAvailable: res.ok ? res.data?.aiAvailable : false,
+          aiError: res.ok ? res.data?.aiError : res.error || null,
+          proposedActions: queuedProposals,
           timestamp: new Date().toLocaleTimeString(),
         },
       ]);
@@ -1080,16 +1228,370 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
     }
   };
 
-  const handleEnrollAdminPasskey = async () => {
+  const handleRunIntelligentAnalysis = async () => {
+    setRunningIntelligent(true);
+    setBanner(null);
+    try {
+      const res = await apiRequest<IntelligentSystemReport>('/api/admin/ai/intelligent-report', {
+        method: 'POST',
+        body: JSON.stringify({ windowHours: intelligentWindowHours }),
+      });
+      if (!res.ok || !res.data) {
+        setBanner({ type: 'err', text: res.error || 'Failed to execute AI Intelligent system audit.' });
+        return;
+      }
+      setIntelligentReport(res.data);
+      if (res.data.providerHealthSnapshot) {
+        setAiProviders(res.data.providerHealthSnapshot);
+      }
+      if (res.data.proposedActions && res.data.proposedActions.length > 0) {
+        setAiProposals((prev) => {
+          let next = [...prev];
+          for (const p of res.data!.proposedActions) {
+            next = upsertById(next, p, 80);
+          }
+          return next;
+        });
+      }
+      setBanner({
+        type: res.data.aiAvailable ? 'ok' : 'err',
+        text: res.data.aiAvailable
+          ? `15-Section AI Intelligent Audit completed via ${res.data.engineMode.toUpperCase()} (${res.data.modelUsed}).`
+          : `AI Intelligent Audit fell back to Non-LLM Baseline Telemetry: ${res.data.aiError || 'AI provider unavailable.'}`,
+      });
+    } finally {
+      setRunningIntelligent(false);
+    }
+  };
+
+  const handleRefreshAiHealth = async () => {
+    setActionBusy('refresh-ai-health');
+    try {
+      const [hRes, eRes, pRes] = await Promise.all([
+        apiRequest<{
+          providers: AiProviderHealthStatus[];
+          errorSummary: { lastHourCount: number; criticalLastHour: number; bySourceLastHour: Record<string, number> };
+        }>('/api/admin/ai/health'),
+        apiRequest<{ errors: SystemErrorRecord[] }>('/api/admin/errors?limit=40'),
+        apiRequest<{ proposals: AiActionProposalRecord[] }>('/api/admin/ai/proposals'),
+      ]);
+      if (hRes.ok && hRes.data) {
+        setAiProviders(hRes.data.providers || []);
+        setErrorSummary(hRes.data.errorSummary || null);
+      }
+      if (eRes.ok && eRes.data) {
+        setRecentErrors(eRes.data.errors || []);
+      }
+      if (pRes.ok && pRes.data) {
+        setAiProposals(pRes.data.proposals || []);
+      }
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleSpeakReport = (mode: 'executive' | 'full') => {
+    if (!speechSupported || !intelligentReport) return;
+    window.speechSynthesis.cancel();
+    setSpeechMode(mode);
+
+    const text =
+      mode === 'executive'
+        ? `Chakravyuh AI System Audit Report. Overall status: ${intelligentReport.overallStatus.replace(/_/g, ' ')}. ${intelligentReport.spokenSummary || intelligentReport.executiveSummary}`
+        : [
+            `Chakravyuh AI Complete 15-Section System Audit. Overall status: ${intelligentReport.overallStatus.replace(/_/g, ' ')}.`,
+            intelligentReport.executiveSummary,
+            ...intelligentReport.sections.map(
+              (s) => `Section ${s.id}, ${s.title}. Status ${s.status}. ${s.summary}`
+            ),
+          ].join(' ');
+
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.rate = 1;
+    utterance.onend = () => setSpeechState('idle');
+    utterance.onerror = () => setSpeechState('idle');
+    setSpeechState('speaking');
+    window.speechSynthesis.speak(utterance);
+  };
+
+  const handlePauseResumeSpeech = () => {
+    if (!speechSupported) return;
+    if (speechState === 'speaking') {
+      window.speechSynthesis.pause();
+      setSpeechState('paused');
+    } else if (speechState === 'paused') {
+      window.speechSynthesis.resume();
+      setSpeechState('speaking');
+    }
+  };
+
+  const handleStopSpeech = () => {
+    if (!speechSupported) return;
+    window.speechSynthesis.cancel();
+    setSpeechState('idle');
+  };
+
+  const handleApproveProposal = async (proposal: AiActionProposalRecord) => {
+    setActionBusy(`prop:${proposal.id}`);
+    setBanner(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        executionResult: string;
+        proposal?: AiActionProposalRecord;
+      }>(`/api/admin/ai/proposals/${encodeURIComponent(proposal.id)}/approve`, {
+        method: 'POST',
+        body: JSON.stringify({ confirmed: true }),
+      });
+      if (!res.ok || !res.data) {
+        setBanner({ type: 'err', text: res.error || 'Failed to execute AI action proposal.' });
+        return;
+      }
+      if (res.data.proposal) {
+        setAiProposals((prev) => upsertById(prev, res.data!.proposal!, 80));
+      }
+      setConfirmProposalTarget(null);
+      setBanner({
+        type: 'ok',
+        text: `Executed approved AI proposal: ${res.data.executionResult}`,
+      });
+      void loadGovernanceData({ silent: true });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleRejectProposal = async (proposal: AiActionProposalRecord) => {
+    setActionBusy(`prop:${proposal.id}`);
+    setBanner(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; proposal?: AiActionProposalRecord }>(
+        `/api/admin/ai/proposals/${encodeURIComponent(proposal.id)}/reject`,
+        { method: 'POST' }
+      );
+      if (!res.ok) {
+        setBanner({ type: 'err', text: res.error || 'Failed to reject proposal.' });
+        return;
+      }
+      if (res.data?.proposal) {
+        setAiProposals((prev) => upsertById(prev, res.data!.proposal!, 80));
+      }
+      setBanner({ type: 'ok', text: `Rejected AI proposal: ${proposal.target_label}` });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleCreateAuthorizedUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setActionBusy('create-user');
+    setBanner(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; profile?: UserProfile }>('/api/admin/users/create', {
+        method: 'POST',
+        body: JSON.stringify({
+          username: newUserUsername.trim().toLowerCase(),
+          email: newUserEmail.trim().toLowerCase(),
+          password: newUserPassword,
+          role: newUserRole,
+          status: newUserStatus,
+        }),
+      });
+      if (!res.ok || !res.data?.profile) {
+        setBanner({ type: 'err', text: res.error || 'Unable to provision authorized user.' });
+        return;
+      }
+      setUsers((prev) => upsertById(prev, res.data!.profile!, 300));
+      setCreateUserOpen(false);
+      setNewUserUsername('');
+      setNewUserEmail('');
+      setNewUserPassword('');
+      setNewUserRole('user');
+      setNewUserStatus('approved');
+      setBanner({
+        type: 'ok',
+        text: `Provisioned @${res.data.profile.username} (${res.data.profile.role.toUpperCase()} / ${res.data.profile.status.toUpperCase()}).`,
+      });
+      void loadGovernanceData({ silent: true });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleChangeUserRole = async (targetUser: UserProfile, nextRole: 'user' | 'admin') => {
+    setActionBusy(`role:${targetUser.id}`);
+    setBanner(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; profile?: UserProfile }>(
+        `/api/admin/users/${encodeURIComponent(targetUser.id)}/role`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ role: nextRole }),
+        }
+      );
+      if (!res.ok || !res.data?.profile) {
+        setBanner({ type: 'err', text: res.error || 'Failed to update user role.' });
+        return;
+      }
+      setUsers((prev) => upsertById(prev, res.data!.profile!, 300));
+      setBanner({
+        type: 'ok',
+        text: `Updated @${targetUser.username} role to ${nextRole.toUpperCase()}.`,
+      });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleSoftDeleteUser = async (targetUser: UserProfile) => {
+    setActionBusy(`soft:${targetUser.id}`);
+    setBanner(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; profile?: UserProfile }>(
+        `/api/admin/users/${encodeURIComponent(targetUser.id)}/soft-delete`,
+        { method: 'POST' }
+      );
+      if (!res.ok || !res.data?.profile) {
+        setBanner({ type: 'err', text: res.error || 'Failed to deactivate user.' });
+        return;
+      }
+      setUsers((prev) => upsertById(prev, res.data!.profile!, 300));
+      setBanner({ type: 'ok', text: `Deactivated (soft-deleted) @${targetUser.username}.` });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleRestoreSoftDeletedUser = async (targetUser: UserProfile) => {
+    setActionBusy(`restore:${targetUser.id}`);
+    setBanner(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; profile?: UserProfile }>(
+        `/api/admin/users/${encodeURIComponent(targetUser.id)}/restore`,
+        { method: 'POST' }
+      );
+      if (!res.ok || !res.data?.profile) {
+        setBanner({ type: 'err', text: res.error || 'Failed to restore user.' });
+        return;
+      }
+      setUsers((prev) => upsertById(prev, res.data!.profile!, 300));
+      setBanner({ type: 'ok', text: `Restored @${targetUser.username} to APPROVED status.` });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleConfirmPermanentDelete = async () => {
+    if (!permDeleteTarget) return;
+    if (permDeleteConfirmText.trim().toLowerCase() !== permDeleteTarget.username.toLowerCase()) {
+      setBanner({
+        type: 'err',
+        text: `Type exact username "${permDeleteTarget.username}" to confirm permanent deletion.`,
+      });
+      return;
+    }
+    setActionBusy(`perm:${permDeleteTarget.id}`);
+    setBanner(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; userId: string }>(
+        `/api/admin/users/${encodeURIComponent(permDeleteTarget.id)}`,
+        {
+          method: 'DELETE',
+          body: JSON.stringify({ confirmed: true }),
+        }
+      );
+      if (!res.ok) {
+        setBanner({ type: 'err', text: res.error || 'Permanent deletion failed.' });
+        return;
+      }
+      const deletedUsername = permDeleteTarget.username;
+      setUsers((prev) => prev.filter((u) => u.id !== permDeleteTarget.id));
+      setPermDeleteTarget(null);
+      setPermDeleteConfirmText('');
+      setBanner({ type: 'ok', text: `Permanently deleted account @${deletedUsername}.` });
+      void loadGovernanceData({ silent: true });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleEnrollAdminPasskey = async (explicitStepUpToken?: string) => {
+    const tokenToUse = explicitStepUpToken || cachedStepUpToken || undefined;
+    if (adminPasskeys.length > 0 && !tokenToUse) {
+      setStepUpError('');
+      setStepUpInput('');
+      setStepUpModalOpen(true);
+      return;
+    }
+
     setActionBusy('enroll-passkey');
     setBanner(null);
     try {
-      const res = await registerServerVerifiedPasskey(passkeyLabel.trim() || 'Owner Admin Passkey');
+      const res = await registerServerVerifiedPasskey(
+        passkeyLabel.trim() || 'Owner Admin Passkey',
+        tokenToUse
+      );
+      setCachedStepUpToken(null);
       setAdminProfile((prev) => ({ ...prev, webauthn_enabled: true }));
       setBanner({ type: 'ok', text: `Owner biometric passkey enrolled: ${res.deviceLabel}` });
       await loadGovernanceData();
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Passkey enrollment failed.' });
+      const msg = err instanceof Error ? err.message : 'Passkey enrollment failed.';
+      if (/step-up/i.test(msg)) {
+        setCachedStepUpToken(null);
+        setStepUpError(msg);
+        setStepUpModalOpen(true);
+      } else {
+        setBanner({ type: 'err', text: msg });
+      }
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleVerifyStepUpWithExistingPasskey = async () => {
+    setActionBusy('stepup-verify');
+    setStepUpError('');
+    try {
+      const verified = await verifyServerPasskeyAssertion({ adminOnly: true });
+      if (!verified.stepUpToken) {
+        setStepUpError('Server did not return a step-up token.');
+        return;
+      }
+      setCachedStepUpToken(verified.stepUpToken);
+      setStepUpModalOpen(false);
+      await handleEnrollAdminPasskey(verified.stepUpToken);
+    } catch (err) {
+      setStepUpError(err instanceof Error ? err.message : 'Passkey step-up verification failed.');
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleVerifyStepUpWithPinOrRecovery = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setActionBusy('stepup-verify');
+    setStepUpError('');
+    try {
+      const body =
+        stepUpMode === 'pin'
+          ? { pin: stepUpInput.trim() }
+          : { recoveryCode: stepUpInput.trim() };
+      const res = await apiRequest<{ ok: boolean; stepUpToken?: string }>(
+        '/api/auth/verify-recovery-code',
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }
+      );
+      if (!res.ok || !res.data?.stepUpToken) {
+        setStepUpError(res.error || 'Step-up verification rejected.');
+        return;
+      }
+      setCachedStepUpToken(res.data.stepUpToken);
+      setStepUpModalOpen(false);
+      setStepUpInput('');
+      await handleEnrollAdminPasskey(res.data.stepUpToken);
     } finally {
       setActionBusy(null);
     }
@@ -1198,21 +1700,27 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
   const filteredUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase();
     return users.filter((u) => {
-      if (userStatusFilter === 'pending' && u.status !== 'pending') return false;
-      if (userStatusFilter === 'approved' && u.status !== 'approved') return false;
-      if (
-        userStatusFilter === 'restricted' &&
-        u.status !== 'suspended' &&
-        u.status !== 'revoked' &&
-        u.status !== 'rejected'
-      ) {
-        return false;
+      const isSoftDeleted = Boolean(u.deleted_at);
+      if (userStatusFilter === 'soft_deleted') {
+        if (!isSoftDeleted) return false;
+      } else if (userStatusFilter === 'pending') {
+        if (isSoftDeleted || u.status !== 'pending') return false;
+      } else if (userStatusFilter === 'approved') {
+        if (isSoftDeleted || u.status !== 'approved') return false;
+      } else if (userStatusFilter === 'restricted') {
+        if (
+          isSoftDeleted ||
+          (u.status !== 'suspended' && u.status !== 'revoked' && u.status !== 'rejected')
+        ) {
+          return false;
+        }
       }
       if (!q) return true;
       return (
         u.username.toLowerCase().includes(q) ||
         u.email.toLowerCase().includes(q) ||
-        u.status.toLowerCase().includes(q)
+        u.status.toLowerCase().includes(q) ||
+        u.role.toLowerCase().includes(q)
       );
     });
   }, [users, userSearch, userStatusFilter]);
@@ -1415,6 +1923,314 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
         </div>
       )}
 
+      {/* + Add Authorized User Modal */}
+      {createUserOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleCreateAuthorizedUser}
+            className="max-w-md w-full rounded-2xl bg-white dark:bg-slate-900 border border-purple-500/35 p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center gap-3">
+              <div className="p-2.5 rounded-xl bg-purple-500/15 text-purple-500">
+                <UserPlus className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-bold text-base">Provision Authorized User</h3>
+                <p className="text-xs text-slate-500">Create a verified user or administrator account</p>
+              </div>
+            </div>
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="block font-medium mb-1">Username</label>
+                <input
+                  type="text"
+                  required
+                  value={newUserUsername}
+                  onChange={(e) => setNewUserUsername(e.target.value)}
+                  placeholder="e.g. sec_analyst_1"
+                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Email Address</label>
+                <input
+                  type="email"
+                  required
+                  value={newUserEmail}
+                  onChange={(e) => setNewUserEmail(e.target.value)}
+                  placeholder="analyst@company.com"
+                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Initial Password (min 8 chars)</label>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  value={newUserPassword}
+                  onChange={(e) => setNewUserPassword(e.target.value)}
+                  placeholder="Strong temporary password"
+                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium mb-1">Role</label>
+                  <select
+                    value={newUserRole}
+                    onChange={(e) => setNewUserRole(e.target.value as 'user' | 'admin')}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
+                  >
+                    <option value="user">User</option>
+                    <option value="admin">Admin</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium mb-1">Initial Status</label>
+                  <select
+                    value={newUserStatus}
+                    onChange={(e) => setNewUserStatus(e.target.value as 'approved' | 'pending')}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
+                  >
+                    <option value="approved">Approved</option>
+                    <option value="pending">Pending</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setCreateUserOpen(false)}
+                className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-medium"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={actionBusy === 'create-user'}
+                className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                {actionBusy === 'create-user' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Create Account
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Permanent Delete User Confirmation Modal */}
+      {permDeleteTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="max-w-md w-full rounded-2xl bg-white dark:bg-slate-900 border border-red-500/40 p-6 shadow-2xl space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="p-2.5 rounded-xl bg-red-500/15 text-red-500">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-bold text-base text-red-600 dark:text-red-400">
+                  Permanently Delete @{permDeleteTarget.username}?
+                </h3>
+                <p className="text-xs text-slate-500">Irreversible Auth, Profile, Vault &amp; Album Purge</p>
+              </div>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              This permanently deletes <strong>{permDeleteTarget.email}</strong> from Supabase Auth, removes all sessions/vault/album data, and logs the purge to the immutable Audit Trail. Type{' '}
+              <code className="font-mono font-bold">{permDeleteTarget.username}</code> below to confirm.
+            </p>
+            <input
+              type="text"
+              value={permDeleteConfirmText}
+              onChange={(e) => setPermDeleteConfirmText(e.target.value)}
+              placeholder={`Type ${permDeleteTarget.username}`}
+              className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-red-400/50 text-xs font-mono"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setPermDeleteTarget(null);
+                  setPermDeleteConfirmText('');
+                }}
+                className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-medium"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={
+                  actionBusy === `perm:${permDeleteTarget.id}` ||
+                  permDeleteConfirmText.trim().toLowerCase() !== permDeleteTarget.username.toLowerCase()
+                }
+                onClick={handleConfirmPermanentDelete}
+                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                {actionBusy === `perm:${permDeleteTarget.id}` && (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                )}
+                Confirm Permanent Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* AI Action Proposal Explicit Confirmation Gate Modal */}
+      {confirmProposalTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="max-w-lg w-full rounded-2xl bg-white dark:bg-slate-900 border border-amber-500/40 p-6 shadow-2xl space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="p-2.5 rounded-xl bg-amber-500/15 text-amber-500">
+                <ShieldAlert className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-bold text-base">Confirm AI-Recommended Security Action</h3>
+                <p className="text-xs text-slate-500">
+                  Zero automatic mutations — explicit admin confirmation required
+                </p>
+              </div>
+            </div>
+            <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
+              <div>
+                <span className="font-semibold text-slate-500">Action:</span>{' '}
+                <span className="font-mono font-bold text-purple-600 dark:text-purple-400">
+                  {confirmProposalTarget.action_type}
+                </span>
+              </div>
+              <div>
+                <span className="font-semibold text-slate-500">Target:</span>{' '}
+                <span className="font-semibold">{confirmProposalTarget.target_label}</span>
+              </div>
+              <div>
+                <span className="font-semibold text-slate-500">Purpose:</span>{' '}
+                {confirmProposalTarget.purpose}
+              </div>
+              <div>
+                <span className="font-semibold text-slate-500">Expected Impact:</span>{' '}
+                {confirmProposalTarget.impact_summary}
+              </div>
+              <div className="font-mono text-[11px] text-slate-500 break-all">
+                Payload: {JSON.stringify(confirmProposalTarget.proposed_payload)}
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmProposalTarget(null)}
+                className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-medium"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={actionBusy === `prop:${confirmProposalTarget.id}`}
+                onClick={() => handleApproveProposal(confirmProposalTarget)}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                {actionBusy === `prop:${confirmProposalTarget.id}` && (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                )}
+                <Check className="w-3.5 h-3.5" />
+                Approve &amp; Execute
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Owner Multi-Device Passkey Step-Up Modal */}
+      {stepUpModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="max-w-md w-full rounded-2xl bg-white dark:bg-slate-900 border border-emerald-500/40 p-6 shadow-2xl space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="p-2.5 rounded-xl bg-emerald-500/15 text-emerald-500">
+                <KeyRound className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-bold text-base">Step-Up Authorization Required</h3>
+                <p className="text-xs text-slate-500">
+                  Authorize new device passkey enrollment for {adminProfile.email}
+                </p>
+              </div>
+            </div>
+
+            {stepUpError && (
+              <div className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/30 text-red-600 dark:text-red-300 text-xs">
+                {stepUpError}
+              </div>
+            )}
+
+            <button
+              type="button"
+              disabled={actionBusy === 'stepup-verify'}
+              onClick={handleVerifyStepUpWithExistingPasskey}
+              className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center justify-center gap-2"
+            >
+              <Fingerprint className="w-4 h-4" />
+              Verify Using Existing Enrolled Passkey
+            </button>
+
+            <div className="text-center text-[11px] text-slate-400">OR verify with Admin PIN / Recovery Code</div>
+
+            <div className="flex gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => setStepUpMode('pin')}
+                className={`flex-1 py-1.5 rounded-lg border font-medium ${
+                  stepUpMode === 'pin'
+                    ? 'bg-purple-600 text-white border-purple-600'
+                    : 'border-slate-300 dark:border-slate-700'
+                }`}
+              >
+                Admin PIN
+              </button>
+              <button
+                type="button"
+                onClick={() => setStepUpMode('recovery')}
+                className={`flex-1 py-1.5 rounded-lg border font-medium ${
+                  stepUpMode === 'recovery'
+                    ? 'bg-purple-600 text-white border-purple-600'
+                    : 'border-slate-300 dark:border-slate-700'
+                }`}
+              >
+                Recovery Code
+              </button>
+            </div>
+
+            <form onSubmit={handleVerifyStepUpWithPinOrRecovery} className="space-y-3">
+              <input
+                type={stepUpMode === 'pin' ? 'password' : 'text'}
+                required
+                value={stepUpInput}
+                onChange={(e) => setStepUpInput(e.target.value)}
+                placeholder={
+                  stepUpMode === 'pin' ? 'Enter 4-8 digit Admin PIN' : 'Enter single-use recovery code'
+                }
+                className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-mono"
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setStepUpModalOpen(false)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-medium"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={actionBusy === 'stepup-verify'}
+                  className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  {actionBusy === 'stepup-verify' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Verify &amp; Enroll Passkey
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       <header className="sticky top-0 z-30 border-b border-purple-500/25 bg-white/85 dark:bg-slate-950/85 backdrop-blur-md">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3">
@@ -1433,6 +2249,37 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
           </div>
 
           <div className="flex items-center gap-2">
+            {/* Independent Admin Theme Selector */}
+            <div
+              className="hidden md:inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-900 p-0.5"
+              title="Independent Admin Portal Theme (does not affect User Portal theme)"
+            >
+              {(
+                [
+                  { id: 'light', label: 'Light', icon: Sun },
+                  { id: 'system', label: 'Auto', icon: Monitor },
+                  { id: 'dark', label: 'Dark', icon: Moon },
+                ] as const
+              ).map((opt) => {
+                const Icon = opt.icon;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onChangeTheme(opt.id)}
+                    className={`px-2 py-1 rounded-md text-[11px] font-medium inline-flex items-center gap-1 transition-colors ${
+                      themePreference === opt.id
+                        ? 'bg-purple-600 text-white'
+                        : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <Icon className="w-3 h-3" />
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
             <button
               type="button"
               onClick={() => setAutoRefresh((v) => !v)}
@@ -1734,13 +2581,20 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
                     </span>
                   </div>
                   <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                    <span className="text-slate-500">AI Intelligence Provider</span>
+                    <span className="text-slate-500">AI Intelligence Providers</span>
                     <span className="font-semibold">
-                      {healthStatus?.groqConfigured
-                        ? 'Groq LLM + Rules'
+                      {aiProviders.filter((p) => p.configured).length > 0
+                        ? aiProviders
+                            .filter((p) => p.configured)
+                            .map((p) => p.provider.toUpperCase())
+                            .join(' -> ')
+                        : healthStatus?.groqConfigured
+                        ? 'GROQ -> Rules'
+                        : healthStatus?.geminiConfigured
+                        ? 'GEMINI -> Rules'
                         : healthStatus?.openAiConfigured
-                        ? 'OpenAI + Rules'
-                        : 'Deterministic Rules'}
+                        ? 'OPENAI -> Rules'
+                        : 'Unconfigured (Rules Only)'}
                     </span>
                   </div>
                   <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
@@ -1828,6 +2682,106 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
                           </span>
                         </div>
                         <p className="text-slate-600 dark:text-slate-300">{ev.details}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Real-Time AI Provider Health & Application Error Logs */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-bold text-base flex items-center gap-2">
+                    <Bot className="w-4 h-4 text-purple-500" />
+                    Multi-Provider AI Routing Health
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={handleRefreshAiHealth}
+                    disabled={actionBusy === 'refresh-ai-health'}
+                    className="text-xs px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1"
+                  >
+                    <RefreshCw
+                      className={`w-3 h-3 ${actionBusy === 'refresh-ai-health' ? 'animate-spin' : ''}`}
+                    />
+                    Probe
+                  </button>
+                </div>
+                {aiProviders.length === 0 ? (
+                  <p className="text-xs text-slate-500">Awaiting AI provider telemetry from gateway.</p>
+                ) : (
+                  <div className="space-y-2 text-xs">
+                    {aiProviders.map((prov) => (
+                      <div
+                        key={prov.provider}
+                        className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3"
+                      >
+                        <div>
+                          <div className="font-semibold flex items-center gap-2">
+                            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800">
+                              #{prov.priorityOrder}
+                            </span>
+                            <span className="uppercase">{prov.provider}</span>
+                            <span className="font-mono text-[11px] text-slate-500">{prov.model}</span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5">
+                            Requests: {prov.totalRequests} &bull; Failures: {prov.totalFailures}
+                            {prov.lastLatencyMs !== null ? ` • ${prov.lastLatencyMs}ms` : ''}
+                            {prov.lastErrorMessage ? ` • Last error: ${prov.lastErrorMessage}` : ''}
+                          </div>
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase shrink-0 ${
+                            !prov.configured
+                              ? 'bg-slate-200 dark:bg-slate-800 text-slate-500'
+                              : prov.healthy
+                              ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                              : 'bg-red-500/15 text-red-600 dark:text-red-400'
+                          }`}
+                        >
+                          {!prov.configured ? 'Unconfigured' : prov.healthy ? 'Healthy' : 'Degraded'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-bold text-base flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-500" />
+                    Real-Time Application &amp; System Errors
+                  </h3>
+                  <span className="text-[11px] font-mono text-slate-500">
+                    1h Total: {errorSummary?.lastHourCount ?? recentErrors.length}
+                  </span>
+                </div>
+                {recentErrors.length === 0 ? (
+                  <p className="text-xs text-slate-500">
+                    No runtime, database, AI provider, or storage errors captured since gateway start.
+                  </p>
+                ) : (
+                  <div className="space-y-2 max-h-64 overflow-y-auto pr-1 text-xs">
+                    {recentErrors.slice(0, 20).map((err) => (
+                      <div
+                        key={err.id}
+                        className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-red-500/20"
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <span className="font-mono font-bold uppercase text-[10px] px-2 py-0.5 rounded bg-red-500/10 text-red-600 dark:text-red-400">
+                            {err.source} &bull; {err.severity}
+                          </span>
+                          <span className="text-[11px] text-slate-400">
+                            {new Date(err.created_at).toLocaleString()}
+                          </span>
+                        </div>
+                        <div className="text-slate-700 dark:text-slate-200 break-words">{err.message}</div>
+                        {err.endpoint && (
+                          <div className="text-[11px] font-mono text-slate-500 mt-0.5">{err.endpoint}</div>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -2094,18 +3048,28 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
               <div>
                 <h3 className="font-bold text-base">All Registered Accounts</h3>
                 <p className="text-xs text-slate-500">
-                  Manage access lifecycle across all users. Private Vault records remain strictly unreadable to administrators.
+                  Full user lifecycle, role governance, soft deactivation &amp; permanent deletion. Private Vault and Album data remain strictly unreadable to administrators.
                 </p>
               </div>
-              <div className="relative w-full sm:w-64">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-                <input
-                  type="text"
-                  value={userSearch}
-                  onChange={(e) => setUserSearch(e.target.value)}
-                  placeholder="Search username, email, status..."
-                  className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs focus:outline-none focus:border-purple-500"
-                />
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative w-full sm:w-60">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                  <input
+                    type="text"
+                    value={userSearch}
+                    onChange={(e) => setUserSearch(e.target.value)}
+                    placeholder="Search username, email, role..."
+                    className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs focus:outline-none focus:border-purple-500"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCreateUserOpen(true)}
+                  className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  + Add Authorized User
+                </button>
               </div>
             </div>
 
@@ -2113,15 +3077,27 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
               {(
                 [
                   { id: 'all', label: `All (${users.length})` },
-                  { id: 'pending', label: `Pending (${users.filter((u) => u.status === 'pending').length})` },
-                  { id: 'approved', label: `Approved (${users.filter((u) => u.status === 'approved').length})` },
+                  {
+                    id: 'pending',
+                    label: `Pending (${users.filter((u) => !u.deleted_at && u.status === 'pending').length})`,
+                  },
+                  {
+                    id: 'approved',
+                    label: `Approved (${users.filter((u) => !u.deleted_at && u.status === 'approved').length})`,
+                  },
                   {
                     id: 'restricted',
-                    label: `Suspended / Revoked / Rejected (${
+                    label: `Suspended / Revoked (${
                       users.filter(
-                        (u) => u.status === 'suspended' || u.status === 'revoked' || u.status === 'rejected'
+                        (u) =>
+                          !u.deleted_at &&
+                          (u.status === 'suspended' || u.status === 'revoked' || u.status === 'rejected')
                       ).length
                     })`,
+                  },
+                  {
+                    id: 'soft_deleted',
+                    label: `Deactivated (${users.filter((u) => Boolean(u.deleted_at)).length})`,
                   },
                 ] as const
               ).map((flt) => (
@@ -2151,83 +3127,149 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {filteredUsers.map((u) => (
-                  <tr key={u.id}>
-                    <td className="py-3 pr-4">
-                      <div className="font-semibold">@{u.username}</div>
-                      <div className="text-slate-500">{u.email}</div>
-                    </td>
-                    <td className="py-3 pr-4 uppercase font-mono">{u.role}</td>
-                    <td className="py-3 pr-4">
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                          u.status === 'approved'
-                            ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                            : u.status === 'pending'
-                            ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400'
-                            : 'bg-red-500/10 text-red-600 dark:text-red-400'
-                        }`}
-                      >
-                        {u.status}
-                      </span>
-                    </td>
-                    <td className="py-3 pr-4 text-slate-500">
-                      Passkey: {u.webauthn_enabled ? 'Yes' : 'No'} &bull; PIN:{' '}
-                      {u.app_lock_enabled ? 'Yes' : 'No'}
-                    </td>
-                    <td className="py-3 text-right">
-                      {u.id === adminProfile.id ? (
-                        <span className="text-slate-400 italic">Current Admin</span>
-                      ) : (
-                        <div className="inline-flex items-center gap-1.5">
-                          {u.status !== 'approved' && (
-                            <button
-                              type="button"
-                              disabled={actionBusy === u.id}
-                              onClick={() => handleUpdateUserStatus(u, 'approved')}
-                              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1"
-                            >
-                              {actionBusy === u.id && <Loader2 className="w-3 h-3 animate-spin" />}
-                              {u.status === 'suspended' || u.status === 'revoked' ? 'Restore' : 'Approve'}
-                            </button>
-                          )}
-                          {u.status === 'pending' && (
-                            <button
-                              type="button"
-                              disabled={actionBusy === u.id}
-                              onClick={() => handleUpdateUserStatus(u, 'rejected')}
-                              className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-60 text-white font-semibold"
-                            >
-                              Reject
-                            </button>
-                          )}
-                          {u.status === 'approved' && (
-                            <>
-                              <button
-                                type="button"
-                                disabled={actionBusy === u.id}
-                                onClick={() => handleUpdateUserStatus(u, 'suspended')}
-                                className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1"
-                              >
-                                {actionBusy === u.id && <Loader2 className="w-3 h-3 animate-spin" />}
-                                Suspend
-                              </button>
-                              <button
-                                type="button"
-                                disabled={actionBusy === u.id}
-                                onClick={() => handleUpdateUserStatus(u, 'revoked')}
-                                className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1"
-                              >
-                                <Ban className="w-3 h-3" />
-                                Revoke
-                              </button>
-                            </>
+                {filteredUsers.map((u) => {
+                  const isSoftDeleted = Boolean(u.deleted_at);
+                  return (
+                    <tr key={u.id} className={isSoftDeleted ? 'opacity-70' : ''}>
+                      <td className="py-3 pr-4">
+                        <div className="font-semibold flex items-center gap-1.5">
+                          @{u.username}
+                          {isSoftDeleted && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-[10px] font-mono text-slate-500">
+                              DEACTIVATED
+                            </span>
                           )}
                         </div>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+                        <div className="text-slate-500">{u.email}</div>
+                      </td>
+                      <td className="py-3 pr-4">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase font-mono ${
+                            u.role === 'admin'
+                              ? 'bg-purple-500/15 text-purple-600 dark:text-purple-400'
+                              : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {u.role}
+                        </span>
+                      </td>
+                      <td className="py-3 pr-4">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                            u.status === 'approved' && !isSoftDeleted
+                              ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                              : u.status === 'pending'
+                              ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                              : 'bg-red-500/10 text-red-600 dark:text-red-400'
+                          }`}
+                        >
+                          {isSoftDeleted ? 'soft_deleted' : u.status}
+                        </span>
+                      </td>
+                      <td className="py-3 pr-4 text-slate-500">
+                        Passkey: {u.webauthn_enabled ? 'Yes' : 'No'} &bull; PIN:{' '}
+                        {u.app_lock_enabled ? 'Yes' : 'No'}
+                      </td>
+                      <td className="py-3 text-right">
+                        {u.id === adminProfile.id ? (
+                          <span className="text-slate-400 italic">Current Admin</span>
+                        ) : (
+                          <div className="inline-flex flex-wrap justify-end items-center gap-1.5">
+                            {isSoftDeleted ? (
+                              <button
+                                type="button"
+                                disabled={actionBusy === `restore:${u.id}`}
+                                onClick={() => handleRestoreSoftDeletedUser(u)}
+                                className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1"
+                              >
+                                <RotateCw className="w-3 h-3" />
+                                Restore
+                              </button>
+                            ) : (
+                              <>
+                                {u.status !== 'approved' && (
+                                  <button
+                                    type="button"
+                                    disabled={actionBusy === u.id}
+                                    onClick={() => handleUpdateUserStatus(u, 'approved')}
+                                    className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1"
+                                  >
+                                    {actionBusy === u.id && <Loader2 className="w-3 h-3 animate-spin" />}
+                                    {u.status === 'suspended' || u.status === 'revoked'
+                                      ? 'Restore'
+                                      : 'Approve'}
+                                  </button>
+                                )}
+                                {u.status === 'pending' && (
+                                  <button
+                                    type="button"
+                                    disabled={actionBusy === u.id}
+                                    onClick={() => handleUpdateUserStatus(u, 'rejected')}
+                                    className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-60 text-white font-semibold"
+                                  >
+                                    Reject
+                                  </button>
+                                )}
+                                {u.status === 'approved' && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={actionBusy === u.id}
+                                      onClick={() => handleUpdateUserStatus(u, 'suspended')}
+                                      className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1"
+                                    >
+                                      Suspend
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={actionBusy === u.id}
+                                      onClick={() => handleUpdateUserStatus(u, 'revoked')}
+                                      className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1"
+                                    >
+                                      <Ban className="w-3 h-3" />
+                                      Revoke
+                                    </button>
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={actionBusy === `role:${u.id}`}
+                                  onClick={() =>
+                                    handleChangeUserRole(u, u.role === 'admin' ? 'user' : 'admin')
+                                  }
+                                  className="px-2.5 py-1 rounded-lg border border-purple-500/40 bg-purple-500/10 hover:bg-purple-500/20 text-purple-700 dark:text-purple-300 font-semibold inline-flex items-center gap-1"
+                                  title={u.role === 'admin' ? 'Demote to User' : 'Promote to Admin'}
+                                >
+                                  <ArrowUpDown className="w-3 h-3" />
+                                  {u.role === 'admin' ? 'Demote' : 'Make Admin'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={actionBusy === `soft:${u.id}`}
+                                  onClick={() => handleSoftDeleteUser(u)}
+                                  className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 font-semibold"
+                                >
+                                  Deactivate
+                                </button>
+                              </>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPermDeleteConfirmText('');
+                                setPermDeleteTarget(u);
+                              }}
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-500/10"
+                              title="Permanently Delete Account"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -2819,93 +3861,478 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
         )}
 
         {activeTab === 'ai' && (
-          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col h-[540px]">
-            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                <div className="p-2 rounded-xl bg-purple-500/10 border border-purple-500/30">
-                  <Bot className="w-5 h-5 text-purple-600 dark:text-purple-400" />
-                </div>
+          <div className="space-y-6">
+            {/* 1. Multi-Provider AI Health Status + Run AI Intelligent Trigger */}
+            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-5">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                 <div>
-                  <h3 className="font-bold text-sm">Admin-Only AI Security Analyst</h3>
-                  <p className="text-[11px] text-slate-500">
-                    {healthStatus?.groqConfigured
-                      ? 'Powered by Groq LLM + System Governance Telemetry'
-                      : 'Deterministic Governance Analyst'}
+                  <h3 className="font-bold text-base flex items-center gap-2">
+                    <Sparkles className="w-5 h-5 text-purple-500" />
+                    Run AI Intelligent &mdash; Complete 15-Section System Audit
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Deep multi-provider LLM inspection across authentication, firewall, IDS, traffic, database, error logs, AI health, and isolation boundaries. Zero fabricated findings &amp; spoken voice summary included.
                   </p>
                 </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <select
+                    value={intelligentWindowHours}
+                    onChange={(e) => setIntelligentWindowHours(Number(e.target.value) || 24)}
+                    className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-medium"
+                  >
+                    <option value={6}>Last 6 Hours</option>
+                    <option value={24}>Last 24 Hours</option>
+                    <option value={72}>Last 72 Hours</option>
+                    <option value={168}>Last 7 Days</option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={actionBusy === 'refresh-ai-health'}
+                    onClick={handleRefreshAiHealth}
+                    className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium inline-flex items-center gap-1.5"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${actionBusy === 'refresh-ai-health' ? 'animate-spin' : ''}`}
+                    />
+                    AI Health
+                  </button>
+                  <button
+                    type="button"
+                    disabled={runningIntelligent}
+                    onClick={handleRunIntelligentAnalysis}
+                    className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-2"
+                  >
+                    {runningIntelligent ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-4 h-4" />
+                    )}
+                    {runningIntelligent ? 'Running 15-Section Audit...' : 'Run AI Intelligent'}
+                  </button>
+                </div>
               </div>
-            </div>
 
-            <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50/50 dark:bg-slate-950/40">
-              {aiMessages.map((msg) => (
-                <div
-                  key={msg.id}
-                  className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
-                >
+              {/* Provider Badges */}
+              <div className="flex flex-wrap gap-2 text-xs">
+                {aiProviders.map((prov) => (
                   <div
-                    className={`max-w-[85%] rounded-2xl px-4 py-3 text-xs leading-relaxed whitespace-pre-wrap ${
-                      msg.role === 'user'
-                        ? 'bg-purple-600 text-white rounded-br-sm'
-                        : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-bl-sm'
+                    key={prov.provider}
+                    className={`px-3 py-1.5 rounded-xl border inline-flex items-center gap-2 ${
+                      !prov.configured
+                        ? 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-500'
+                        : prov.healthy
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-red-500/10 border-red-500/30 text-red-700 dark:text-red-300'
                     }`}
                   >
-                    {msg.content}
-                    <div className="mt-1.5 text-[10px] opacity-70">
-                      {msg.timestamp}
-                      {msg.engine ? ` • ${msg.engine}` : ''}
+                    <span className="font-mono font-bold uppercase">
+                      #{prov.priorityOrder} {prov.provider}
+                    </span>
+                    <span className="text-[11px] opacity-80">{prov.model}</span>
+                    <span className="text-[10px] font-bold uppercase">
+                      {!prov.configured ? 'UNSET' : prov.healthy ? 'READY' : 'ERROR'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              {/* 15-Section Intelligent Report Output */}
+              {intelligentReport && (
+                <div className="space-y-5 pt-2 border-t border-slate-200 dark:border-slate-800">
+                  {!intelligentReport.aiAvailable && (
+                    <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-200 text-xs flex items-start gap-2.5">
+                      <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                      <div>
+                        <strong>AI Generative Engine Unavailable:</strong>{' '}
+                        {intelligentReport.aiError || 'Configured AI providers failed.'} Displaying verified deterministic telemetry only.
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Executive Summary + Voice Controls */}
+                  <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase ${
+                            intelligentReport.overallStatus === 'critical'
+                              ? 'bg-red-500/15 text-red-600 dark:text-red-400'
+                              : intelligentReport.overallStatus === 'high_risk'
+                              ? 'bg-orange-500/15 text-orange-600 dark:text-orange-400'
+                              : intelligentReport.overallStatus === 'elevated'
+                              ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                              : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                          }`}
+                        >
+                          Overall: {intelligentReport.overallStatus.replace(/_/g, ' ')}
+                        </span>
+                        <span className="text-[11px] font-mono text-slate-500">
+                          {intelligentReport.engineMode.toUpperCase()} ({intelligentReport.modelUsed}) &bull;{' '}
+                          {new Date(intelligentReport.generatedAt).toLocaleString()}
+                        </span>
+                      </div>
+
+                      {/* Voice Report Controls */}
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                        {!speechSupported ? (
+                          <span className="text-[11px] text-slate-400">
+                            Voice synthesis unsupported in this browser
+                          </span>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleSpeakReport('executive')}
+                              className="px-2.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold inline-flex items-center gap-1"
+                            >
+                              <Volume2 className="w-3.5 h-3.5" />
+                              Listen Summary
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleSpeakReport('full')}
+                              className="px-2.5 py-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 font-semibold inline-flex items-center gap-1"
+                            >
+                              <Volume2 className="w-3.5 h-3.5" />
+                              Full 15-Section Voice
+                            </button>
+                            {speechState !== 'idle' && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={handlePauseResumeSpeech}
+                                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 font-medium inline-flex items-center gap-1"
+                                >
+                                  {speechState === 'speaking' ? (
+                                    <>
+                                      <Pause className="w-3.5 h-3.5" />
+                                      Pause
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Play className="w-3.5 h-3.5" />
+                                      Resume
+                                    </>
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSpeakReport(speechMode)}
+                                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 font-medium inline-flex items-center gap-1"
+                                  title="Replay voice report"
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={handleStopSpeech}
+                                  className="px-2.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white font-medium inline-flex items-center gap-1"
+                                  title="Stop playback"
+                                >
+                                  <Square className="w-3.5 h-3.5" />
+                                  Stop
+                                </button>
+                              </>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <p className="text-xs text-slate-700 dark:text-slate-200 leading-relaxed">
+                      {intelligentReport.executiveSummary}
+                    </p>
+                  </div>
+
+                  {/* Findings Filter + Grid */}
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h4 className="font-bold text-sm">
+                        Verified Security Findings ({intelligentReport.findings.length})
+                      </h4>
+                      <div className="flex flex-wrap gap-1.5 text-[11px]">
+                        {(['all', 'critical', 'high', 'medium', 'low', 'informational'] as const).map(
+                          (sev) => (
+                            <button
+                              key={sev}
+                              type="button"
+                              onClick={() => setFindingSeverityFilter(sev)}
+                              className={`px-2.5 py-1 rounded-lg border font-medium capitalize ${
+                                findingSeverityFilter === sev
+                                  ? 'bg-purple-600 text-white border-purple-600'
+                                  : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              {sev}
+                            </button>
+                          )
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                      {intelligentReport.findings
+                        .filter(
+                          (f) => findingSeverityFilter === 'all' || f.severity === findingSeverityFilter
+                        )
+                        .map((f) => (
+                          <div
+                            key={f.id}
+                            className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold">{f.title}</span>
+                              <span
+                                className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                  f.severity === 'critical'
+                                    ? 'bg-red-500/15 text-red-600 dark:text-red-400'
+                                    : f.severity === 'high'
+                                    ? 'bg-orange-500/15 text-orange-600 dark:text-orange-400'
+                                    : f.severity === 'medium'
+                                    ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                    : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                                }`}
+                              >
+                                {f.severity}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-500">
+                              Component: {f.affectedComponent} &bull; Confidence: {f.confidence}
+                            </div>
+                            <p className="text-slate-600 dark:text-slate-300">{f.evidence}</p>
+                            <p className="text-[11px] text-purple-600 dark:text-purple-400">
+                              Recommendation: {f.recommendation}
+                            </p>
+                          </div>
+                        ))}
                     </div>
                   </div>
-                </div>
-              ))}
-              {aiBusy && (
-                <div className="flex items-center gap-2 text-xs text-slate-500">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-purple-500" />
-                  Analyzing system IDS and firewall telemetry...
+
+                  {/* All 15 Structured Audit Sections */}
+                  <div className="space-y-3">
+                    <h4 className="font-bold text-sm">15-Section Deep Inspection Matrix</h4>
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+                      {intelligentReport.sections.map((sec) => (
+                        <div
+                          key={sec.id}
+                          className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="font-bold">
+                              {sec.id}. {sec.title}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
+                                sec.status === 'critical'
+                                  ? 'bg-red-500/15 text-red-600 dark:text-red-400'
+                                  : sec.status === 'attention'
+                                  ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                  : sec.status === 'unavailable'
+                                  ? 'bg-slate-200 dark:bg-slate-800 text-slate-500'
+                                  : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                              }`}
+                            >
+                              {sec.status}
+                            </span>
+                          </div>
+                          <p className="text-slate-600 dark:text-slate-300 leading-relaxed">{sec.summary}</p>
+                          {sec.details && sec.details.length > 0 && (
+                            <ul className="space-y-0.5 text-[11px] text-slate-500 list-disc pl-4">
+                              {sec.details.slice(0, 4).map((d, i) => (
+                                <li key={i}>{d}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
 
-            <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5 bg-white dark:bg-slate-900">
-              <div className="flex flex-wrap gap-1.5">
-                {[
-                  'Summarize open IDS alerts and attacker IPs',
-                  'Which accounts need approval or review?',
-                  'Should we activate Emergency Security Lockdown?',
-                ].map((prompt) => (
-                  <button
-                    key={prompt}
-                    type="button"
-                    disabled={aiBusy}
-                    onClick={() => handleSendAiQuestion(prompt)}
-                    className="text-[11px] px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-purple-500/10 hover:text-purple-600 dark:hover:text-purple-400"
-                  >
-                    {prompt}
-                  </button>
-                ))}
+            {/* 2. AI Action Proposals — Explicit Admin Confirmation Gate */}
+            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-bold text-base flex items-center gap-2">
+                    <ShieldAlert className="w-4 h-4 text-amber-500" />
+                    AI Action Proposals (Explicit Admin Confirmation Gate)
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    AI suggestions never execute automatically. Review target, purpose, and impact before authorizing execution.
+                  </p>
+                </div>
+                <span className="text-xs font-mono px-2.5 py-1 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400">
+                  {aiProposals.filter((p) => p.status === 'pending').length} Pending
+                </span>
               </div>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  handleSendAiQuestion();
-                }}
-                className="flex gap-2"
-              >
-                <input
-                  type="text"
-                  value={aiInput}
-                  onChange={(e) => setAiInput(e.target.value)}
-                  placeholder="Ask about system threats, blocked IPs, or lockdown posture..."
-                  className="flex-1 px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs focus:outline-none focus:border-purple-500"
-                />
-                <button
-                  type="submit"
-                  disabled={aiBusy || !aiInput.trim()}
-                  className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+
+              {aiProposals.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  No AI action proposals queued yet. Ask the AI Analyst or run &ldquo;Run AI Intelligent&rdquo; when remediation is warranted.
+                </p>
+              ) : (
+                <div className="space-y-2.5 text-xs">
+                  {aiProposals.slice(0, 20).map((prop) => (
+                    <div
+                      key={prop.id}
+                      className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono font-bold text-purple-600 dark:text-purple-400">
+                            {prop.action_type}
+                          </span>
+                          <span className="font-semibold">{prop.target_label}</span>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                              prop.status === 'pending'
+                                ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                : prop.status === 'executed'
+                                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                : 'bg-slate-200 dark:bg-slate-800 text-slate-500'
+                            }`}
+                          >
+                            {prop.status}
+                          </span>
+                        </div>
+                        <p className="text-slate-600 dark:text-slate-300">
+                          <strong>Purpose:</strong> {prop.purpose} &bull; <strong>Impact:</strong>{' '}
+                          {prop.impact_summary}
+                        </p>
+                        {prop.execution_result && (
+                          <div className="text-[11px] font-mono text-slate-500">
+                            Outcome: {prop.execution_result}
+                          </div>
+                        )}
+                      </div>
+
+                      {prop.status === 'pending' && (
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={actionBusy === `prop:${prop.id}`}
+                            onClick={() => setConfirmProposalTarget(prop)}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold inline-flex items-center gap-1"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            Review &amp; Approve
+                          </button>
+                          <button
+                            type="button"
+                            disabled={actionBusy === `prop:${prop.id}`}
+                            onClick={() => handleRejectProposal(prop)}
+                            className="px-3 py-1.5 rounded-lg border border-red-500/40 text-red-600 dark:text-red-400 hover:bg-red-500/10 font-semibold inline-flex items-center gap-1"
+                          >
+                            <XCircle className="w-3.5 h-3.5" />
+                            Reject
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* 3. Multi-Turn Admin-Only AI Security Analyst Chat */}
+            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col h-[520px]">
+              <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                <div className="flex items-center gap-3">
+                  <div className="p-2 rounded-xl bg-purple-500/10 border border-purple-500/30">
+                    <Bot className="w-5 h-5 text-purple-600 dark:text-purple-400" />
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-sm">Admin-Only AI Security Analyst</h3>
+                    <p className="text-[11px] text-slate-500">
+                      Multi-turn telemetry reasoning across Groq / Gemini / OpenAI &bull; Zero private Vault/Album access
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50/50 dark:bg-slate-950/40">
+                {aiMessages.map((msg) => (
+                  <div
+                    key={msg.id}
+                    className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
+                  >
+                    <div
+                      className={`max-w-[85%] rounded-2xl px-4 py-3 text-xs leading-relaxed whitespace-pre-wrap ${
+                        msg.role === 'user'
+                          ? 'bg-purple-600 text-white rounded-br-sm'
+                          : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-bl-sm'
+                      }`}
+                    >
+                      {msg.aiAvailable === false && (
+                        <div className="mb-2 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-[11px]">
+                          AI Unavailable: {msg.aiError || 'Factual telemetry baseline displayed'}
+                        </div>
+                      )}
+                      {msg.content}
+                      {msg.proposedActions && msg.proposedActions.length > 0 && (
+                        <div className="mt-2 pt-2 border-t border-slate-200 dark:border-slate-800 text-[11px] text-amber-600 dark:text-amber-400 font-semibold">
+                          Queued {msg.proposedActions.length} action proposal(s) above for your explicit approval.
+                        </div>
+                      )}
+                      <div className="mt-1.5 text-[10px] opacity-70">
+                        {msg.timestamp}
+                        {msg.engine ? ` • ${msg.engine}` : ''}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+                {aiBusy && (
+                  <div className="flex items-center gap-2 text-xs text-slate-500">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-purple-500" />
+                    Analyzing real-time IDS, error logs, and governance telemetry...
+                  </div>
+                )}
+              </div>
+
+              <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5 bg-white dark:bg-slate-900">
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    'Summarize open IDS alerts, attacker IPs, and recent errors',
+                    'Which accounts need approval or security review?',
+                    'Propose blocking the highest-risk unblocked IP if justified',
+                  ].map((prompt) => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      disabled={aiBusy}
+                      onClick={() => handleSendAiQuestion(prompt)}
+                      className="text-[11px] px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-purple-500/10 hover:text-purple-600 dark:hover:text-purple-400"
+                    >
+                      {prompt}
+                    </button>
+                  ))}
+                </div>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleSendAiQuestion();
+                  }}
+                  className="flex gap-2"
                 >
-                  <Send className="w-3.5 h-3.5" />
-                  Analyze
-                </button>
-              </form>
+                  <input
+                    type="text"
+                    value={aiInput}
+                    onChange={(e) => setAiInput(e.target.value)}
+                    placeholder="Ask follow-ups about threats, AI health, error spikes, or proposals..."
+                    className="flex-1 px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs focus:outline-none focus:border-purple-500"
+                  />
+                  <button
+                    type="submit"
+                    disabled={aiBusy || !aiInput.trim()}
+                    className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    Analyze
+                  </button>
+                </form>
+              </div>
             </div>
           </div>
         )}
@@ -2970,7 +4397,7 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
                 <button
                   type="button"
                   disabled={actionBusy === 'enroll-passkey' || platformSupported === false}
-                  onClick={handleEnrollAdminPasskey}
+                  onClick={() => void handleEnrollAdminPasskey()}
                   className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5"
                 >
                   {actionBusy === 'enroll-passkey' ? (
@@ -2978,9 +4405,14 @@ export function AdminDashboard({ adminProfile: initialProfile, onSignOut }: Admi
                   ) : (
                     <Plus className="w-3.5 h-3.5" />
                   )}
-                  Enroll Passkey
+                  {adminPasskeys.length > 0 ? 'Enroll New Device (Step-Up)' : 'Enroll Passkey'}
                 </button>
               </div>
+              {adminPasskeys.length > 0 && (
+                <p className="text-[11px] text-slate-500">
+                  Multi-device enrollment requires step-up verification via an existing Passkey, Admin App-Lock PIN, or Recovery Code before the server issues a WebAuthn challenge.
+                </p>
+              )}
 
               {adminPasskeys.length > 0 && (
                 <button

@@ -268,15 +268,8 @@ export function UserAuth({ onBack, onAuthenticated }: UserAuthProps) {
       // Fallback when backend service role isn't configured (status 503 / 0)
       let fallbackEmail = rawId.toLowerCase();
       if (!rawId.includes('@')) {
-        const { data: resolved } = await supabase.rpc('resolve_login_email', {
-          p_identifier: rawId.replace(/^@/, ''),
-        });
-        if (typeof resolved === 'string' && resolved.includes('@')) {
-          fallbackEmail = resolved.toLowerCase();
-        } else {
-          setError('No account found for that username. Try signing in with your email address.');
-          return;
-        }
+        setError('Backend authentication gateway is currently offline. Sign in with your registered email address.');
+        return;
       }
 
       const { data: signInData, error: signInErr } = await supabase.auth.signInWithPassword({

@@ -22,11 +22,14 @@ import {
   analyzeRealIdsTelemetry,
   isIdsMonitoringEnabled,
 } from '../services/idsService.js';
+import crypto from 'node:crypto';
 import {
   computeUserRiskAssessment,
   askPersonalSecurityAssistant,
   askAdminSecurityAssistant,
   computeAdminIdsIntelligenceAnalysis,
+  runCompleteIntelligentAnalysis,
+  type AiActionType,
   type AssistantMessage,
 } from '../services/aiIntelligence.js';
 import { realtimeBus } from '../services/realtimeBus.js';
@@ -42,6 +45,21 @@ import {
   recordTrafficEvent,
 } from '../services/trafficMonitor.js';
 import { analyzeUrlStaticSafety } from '../services/urlAnalyzer.js';
+import { getAiProviderStatuses, hasConfiguredAiProvider } from '../services/aiProvider.js';
+import {
+  getRecentSystemErrors,
+  getRecentErrorSummary,
+  recordSystemError,
+} from '../services/errorMonitor.js';
+import { validateAlbumUploadBase64 } from '../services/photoValidator.js';
+import {
+  pbkdf2HashSha256Base64,
+  constantTimeEquals,
+  verifyHashedRecoveryCode,
+  issueStepUpGrant,
+  verifyStepUpGrant,
+  consumeStepUpGrant,
+} from '../services/stepUpService.js';
 
 export const apiRouter = Router();
 
@@ -265,7 +283,10 @@ apiRouter.get('/health', async (_req, res) => {
     getTrafficSnapshot(10),
   ]);
   const groqConfigured = Boolean(process.env.GROQ_API_KEY?.trim());
+  const geminiConfigured = Boolean(process.env.GEMINI_API_KEY?.trim());
   const openAiConfigured = Boolean(process.env.OPENAI_API_KEY?.trim());
+  const aiProviders = getAiProviderStatuses();
+  const errorSummary = getRecentErrorSummary();
   const supabaseConfigured = isBackendSupabaseConfigured();
 
   let supabaseConnected = false;
@@ -315,9 +336,13 @@ apiRouter.get('/health', async (_req, res) => {
     supabaseConnected,
     supabaseDbLatencyMs,
     authServiceStatus,
-    aiEngineMode: groqConfigured || openAiConfigured ? 'hybrid_llm_assisted' : 'deterministic_rule_engine',
+    aiEngineMode: hasConfiguredAiProvider() ? 'multi_provider_llm' : 'deterministic_rule_engine',
     groqConfigured,
+    geminiConfigured,
     openAiConfigured,
+    aiProviders,
+    recentErrorCount: errorSummary.lastHourCount,
+    storageBucket: 'user-albums',
     emergencyLockdown: lockdown.emergency_lockdown,
     firewallEnabled: secConfig.firewall_enabled,
     idsEnabled: isIdsMonitoringEnabled(),
@@ -620,6 +645,14 @@ apiRouter.post('/auth/login', async (req, res) => {
 
   if (profErr || !profile) {
     res.status(403).json({ error: 'Account profile record is missing. Contact an administrator.' });
+    return;
+  }
+
+  if (profile.deleted_at) {
+    res.status(403).json({
+      error: 'This account has been deactivated by an administrator.',
+      status: 'deleted',
+    });
     return;
   }
 
@@ -945,7 +978,7 @@ apiRouter.post('/auth/admin-login', async (req, res) => {
     .eq('id', signInData.user.id)
     .single();
 
-  if (profErr || !profile || profile.role !== 'admin' || profile.status !== 'approved') {
+  if (profErr || !profile || profile.deleted_at || profile.role !== 'admin' || profile.status !== 'approved') {
     await recordAndBroadcastIdsAlert({
       userId: signInData.user.id,
       alertType: 'IDS_UNAUTHORIZED_ADMIN_PORTAL_ATTEMPT',
@@ -998,14 +1031,134 @@ apiRouter.post('/auth/admin-login', async (req, res) => {
 
   res.json({
     ok: true,
-    profile,
+    profile: sanitizeProfileRecord(profile),
     requiresBiometric: Boolean(profile.webauthn_enabled && passkeys && passkeys.length > 0),
     passkeyCount: passkeys?.length || 0,
+    hasAdminPin: Boolean(profile.app_lock_enabled && profile.app_lock_pin_hash && profile.app_lock_salt),
+    hasRecoveryCodes: Boolean(profile.recovery_code_hash && profile.recovery_code_salt),
     session: {
       access_token: signInData.session.access_token,
       refresh_token: signInData.session.refresh_token,
     },
   });
+});
+
+// Server-side step-up verification via App-Lock PIN or Emergency Recovery Code (for Admin login / new device passkey enrollment)
+apiRouter.post('/auth/verify-recovery-code', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const admin = getSupabaseAdmin()!;
+  const sourceIp = extractClientIp(req);
+  const userId = req.authUser!.id;
+  const lockoutKey = `stepup:${sourceIp}:${userId}`;
+  const lockStatus = checkLoginLockout(lockoutKey);
+  if (lockStatus.locked) {
+    res.setHeader('Retry-After', String(lockStatus.retryAfterSeconds));
+    res.status(429).json({
+      error: `Too many failed step-up verification attempts. Retry in ${lockStatus.retryAfterSeconds}s.`,
+      retryAfterSeconds: lockStatus.retryAfterSeconds,
+    });
+    return;
+  }
+
+  const method = req.body?.method === 'pin' ? 'pin' : 'recovery_code';
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+  const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+
+  const { data: profile, error } = await admin
+    .from('profiles')
+    .select('id, email, username, role, app_lock_enabled, app_lock_pin_hash, app_lock_salt, recovery_code_hash, recovery_code_salt')
+    .eq('id', userId)
+    .single();
+
+  if (error || !profile) {
+    res.status(404).json({ error: 'Account profile not found.' });
+    return;
+  }
+
+  if (method === 'pin') {
+    if (!profile.app_lock_enabled || !profile.app_lock_pin_hash || !profile.app_lock_salt) {
+      res.status(400).json({ error: 'No App-Lock PIN is configured for this account.' });
+      return;
+    }
+    if (!/^\d{4,8}$/.test(pin)) {
+      res.status(400).json({ error: 'Enter a valid 4-8 digit PIN.' });
+      return;
+    }
+    const candidateHash = pbkdf2HashSha256Base64(pin, profile.app_lock_salt, 200_000);
+    if (!constantTimeEquals(candidateHash, profile.app_lock_pin_hash)) {
+      recordLoginFailure(lockoutKey, 5, 5 * 60_000);
+      res.status(401).json({ error: 'Incorrect App-Lock PIN.' });
+      return;
+    }
+    clearLoginLockout(lockoutKey);
+    const stepUpToken = issueStepUpGrant(userId, 'pin');
+    if (profile.role === 'admin') {
+      await admin.from('admin_audit_logs').insert({
+        admin_id: userId,
+        admin_email: profile.email,
+        action: 'ADMIN_PIN_STEPUP_VERIFIED',
+        details: `Administrator verified App-Lock PIN step-up from IP ${sourceIp}.`,
+      });
+    }
+    res.json({ ok: true, verified: true, method: 'pin', stepUpToken });
+    return;
+  }
+
+  if (!profile.recovery_code_hash || !profile.recovery_code_salt) {
+    res.status(400).json({ error: 'No Emergency Recovery Codes have been generated for this account.' });
+    return;
+  }
+  if (!code) {
+    res.status(400).json({ error: 'Enter an emergency recovery code.' });
+    return;
+  }
+
+  const check = verifyHashedRecoveryCode(code, profile.recovery_code_hash, profile.recovery_code_salt);
+  if (!check.valid || !check.updatedHashJoined) {
+    const tracker = recordLoginFailure(lockoutKey, 5, 5 * 60_000);
+    if (tracker.failures >= 3) {
+      await recordAndBroadcastIdsAlert({
+        userId,
+        alertType: 'IDS_ADMIN_AUTH_FAILURE',
+        severity: 'high',
+        sourceIp,
+        description: `Repeated invalid emergency recovery code attempts for @${profile.username}.`,
+        actionTaken: 'Step-up verification denied',
+      });
+    }
+    res.status(401).json({ error: 'Invalid or already used emergency recovery code.' });
+    return;
+  }
+
+  clearLoginLockout(lockoutKey);
+  await admin
+    .from('profiles')
+    .update({ recovery_code_hash: check.updatedHashJoined })
+    .eq('id', userId);
+
+  const remainingCodes = check.updatedHashJoined.split(':').filter((p) => p && p !== 'USED').length;
+  const stepUpToken = issueStepUpGrant(userId, 'recovery_code');
+
+  await admin.from('security_events').insert({
+    user_id: userId,
+    layer: 'auth',
+    event_type: 'EMERGENCY_RECOVERY_CODE_USED',
+    status: 'warning',
+    severity: 'medium',
+    actor: profile.username,
+    details: `One-time emergency recovery code redeemed (${remainingCodes} remaining).`,
+    ip_address: sourceIp,
+  });
+
+  if (profile.role === 'admin') {
+    await admin.from('admin_audit_logs').insert({
+      admin_id: userId,
+      admin_email: profile.email,
+      action: 'ADMIN_RECOVERY_CODE_VERIFIED',
+      details: `Administrator verified emergency recovery code from IP ${sourceIp} (${remainingCodes} remaining).`,
+    });
+  }
+
+  res.json({ ok: true, verified: true, method: 'recovery_code', stepUpToken, remainingCodes });
 });
 
 apiRouter.post('/auth/logout-all', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -1036,6 +1189,25 @@ apiRouter.post('/auth/logout-all', requireAuth, async (req: AuthenticatedRequest
 // REAL SERVER-VERIFIED WEBAUTHN / BIOMETRIC PASSKEY ENDPOINTS
 // =============================================================================
 apiRouter.post('/webauthn/register/options', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const admin = getSupabaseAdmin()!;
+  if (req.authUser!.role === 'admin') {
+    const { count } = await admin
+      .from('webauthn_credentials')
+      .select('*', { count: 'exact', head: true })
+      .eq('user_id', req.authUser!.id);
+    if ((count || 0) > 0) {
+      const stepUpToken = typeof req.body?.stepUpToken === 'string' ? req.body.stepUpToken : undefined;
+      if (!verifyStepUpGrant(stepUpToken, req.authUser!.id)) {
+        res.status(403).json({
+          error:
+            'Additional step-up authorization (Admin PIN, Recovery Code, or existing Passkey) is required before enrolling another device passkey on an administrator account.',
+          requiresStepUp: true,
+        });
+        return;
+      }
+    }
+  }
+
   const rpId = resolveRpId(
     req.headers.host,
     typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
@@ -1072,6 +1244,7 @@ apiRouter.post('/webauthn/register/verify', requireAuth, async (req: Authenticat
     publicKeySpki,
     deviceLabel,
     transports,
+    stepUpToken,
   } = req.body as {
     challengeId?: string;
     credentialId?: string;
@@ -1080,7 +1253,22 @@ apiRouter.post('/webauthn/register/verify', requireAuth, async (req: Authenticat
     publicKeySpki?: string;
     deviceLabel?: string;
     transports?: string[];
+    stepUpToken?: string;
   };
+
+  if (req.authUser!.role === 'admin') {
+    const { count } = await admin
+      .from('webauthn_credentials')
+      .select('*', { count: 'exact', head: true })
+      .eq('user_id', req.authUser!.id);
+    if ((count || 0) > 0 && !consumeStepUpGrant(stepUpToken, req.authUser!.id)) {
+      res.status(403).json({
+        error: 'Missing or expired step-up verification token for administrator multi-device passkey enrollment.',
+        requiresStepUp: true,
+      });
+      return;
+    }
+  }
 
   if (!challengeId || !credentialId || !clientDataJSON || !authenticatorData || !publicKeySpki) {
     res.status(400).json({ error: 'Missing required WebAuthn registration attestation fields.' });
@@ -1284,7 +1472,8 @@ apiRouter.post('/webauthn/auth/verify', requireAuth, async (req: AuthenticatedRe
       });
     }
 
-    res.json({ ok: true, verified: true, deviceLabel: storedCred.device_label });
+    const stepUpToken = issueStepUpGrant(req.authUser!.id, 'passkey');
+    res.json({ ok: true, verified: true, deviceLabel: storedCred.device_label, stepUpToken });
   } catch (err) {
     await admin.from('ids_alerts').insert({
       user_id: req.authUser!.id,
@@ -1523,14 +1712,330 @@ apiRouter.post('/admin/ai-assistant', requireAdmin, async (req: AuthenticatedReq
 
   try {
     const result = await askAdminSecurityAssistant({
+      adminId: req.authUser!.id,
       adminEmail: req.authUser!.email,
-      question: question.slice(0, 1000),
+      question: question.slice(0, 1500),
       history,
     });
     res.json(result);
   } catch (err) {
+    void recordSystemError({
+      source: 'ai_provider',
+      severity: 'error',
+      endpoint: '/api/admin/ai-assistant',
+      message: err instanceof Error ? err.message : 'Admin AI assistant error.',
+    });
     res.status(500).json({ error: err instanceof Error ? err.message : 'Admin AI assistant error.' });
   }
+});
+
+apiRouter.get('/admin/ai/health', requireAdmin, async (_req: AuthenticatedRequest, res) => {
+  res.json({
+    providers: getAiProviderStatuses(),
+    hasConfiguredProvider: hasConfiguredAiProvider(),
+    errorSummary: getRecentErrorSummary(),
+  });
+});
+
+apiRouter.get('/admin/ai/usage', requireAdmin, async (_req: AuthenticatedRequest, res) => {
+  const admin = getSupabaseAdmin()!;
+  try {
+    const { data, error } = await admin
+      .from('ai_usage_logs')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(80);
+    if (error) {
+      res.json({ logs: [], warning: error.message });
+      return;
+    }
+    res.json({ logs: data || [] });
+  } catch (err) {
+    res.json({ logs: [], warning: err instanceof Error ? err.message : 'Unable to query ai_usage_logs.' });
+  }
+});
+
+apiRouter.get('/admin/errors', requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const limit = Math.min(200, Math.max(10, Number(req.query.limit) || 60));
+  const errors = await getRecentSystemErrors(limit);
+  res.json({
+    errors,
+    summary: getRecentErrorSummary(),
+  });
+});
+
+apiRouter.post('/admin/ai/intelligent-report', requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const admin = getSupabaseAdmin()!;
+  const windowHours = Math.min(168, Math.max(1, Number(req.body?.windowHours) || 24));
+  try {
+    const report = await runCompleteIntelligentAnalysis({
+      adminId: req.authUser!.id,
+      adminEmail: req.authUser!.email,
+      windowHours,
+    });
+
+    await admin.from('admin_audit_logs').insert({
+      admin_id: req.authUser!.id,
+      admin_email: req.authUser!.email,
+      action: 'RUN_AI_INTELLIGENT_AUDIT',
+      details: `Executed 15-section AI Intelligent system audit (${report.engineMode}, status=${report.overallStatus}, proposals=${report.proposedActions.length}).`,
+    });
+
+    res.json(report);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to generate AI Intelligent report.';
+    void recordSystemError({
+      source: 'ai_provider',
+      severity: 'error',
+      endpoint: '/api/admin/ai/intelligent-report',
+      message: msg,
+    });
+    res.status(500).json({ error: msg });
+  }
+});
+
+apiRouter.get('/admin/ai/proposals', requireAdmin, async (_req: AuthenticatedRequest, res) => {
+  const admin = getSupabaseAdmin()!;
+  try {
+    const { data, error } = await admin
+      .from('ai_action_proposals')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(50);
+    if (error) {
+      res.json({ proposals: [], warning: error.message });
+      return;
+    }
+    res.json({ proposals: data || [] });
+  } catch {
+    res.json({ proposals: [] });
+  }
+});
+
+apiRouter.post('/admin/ai/proposals/:proposalId/approve', requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const admin = getSupabaseAdmin()!;
+  const rawId = req.params.proposalId;
+  const proposalId = (Array.isArray(rawId) ? rawId[0] : rawId || '').trim();
+  const confirmed = Boolean(req.body?.confirmed);
+
+  if (!isValidUuid(proposalId)) {
+    res.status(400).json({ error: 'Invalid AI proposal identifier format.' });
+    return;
+  }
+  if (!confirmed) {
+    res.status(400).json({ error: 'Explicit administrator confirmation (`confirmed: true`) is required.' });
+    return;
+  }
+
+  const { data: proposal, error: fetchErr } = await admin
+    .from('ai_action_proposals')
+    .select('*')
+    .eq('id', proposalId)
+    .single();
+
+  if (fetchErr || !proposal) {
+    res.status(404).json({ error: 'AI action proposal not found.' });
+    return;
+  }
+
+  if (proposal.status !== 'pending') {
+    res.status(409).json({ error: `Proposal is already in '${proposal.status}' state.` });
+    return;
+  }
+
+  if (proposal.expires_at && new Date(proposal.expires_at).getTime() < Date.now()) {
+    await admin.from('ai_action_proposals').update({ status: 'expired' }).eq('id', proposalId);
+    res.status(410).json({ error: 'This AI proposal has expired. Run AI analysis again to generate a fresh proposal.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const payload = (proposal.proposed_payload || {}) as Record<string, unknown>;
+  const actionType = proposal.action_type as AiActionType;
+  let execResult = '';
+
+  try {
+    if (actionType === 'block_ip') {
+      const ip = String(payload.ipAddress || proposal.target_id || '').trim();
+      const reason = String(payload.reason || proposal.purpose || 'Approved AI containment proposal').slice(0, 240);
+      if (!ip || !/^[a-fA-F0-9.:]{3,45}$/.test(ip)) throw new Error('Invalid target IP address in proposal.');
+      const { data: blockedRow, error: bErr } = await admin
+        .from('blocked_ips')
+        .upsert({ ip_address: ip, reason, blocked_by: req.authUser!.email, is_active: true }, { onConflict: 'ip_address' })
+        .select('*')
+        .single();
+      if (bErr) throw new Error(bErr.message);
+      if (blockedRow) realtimeBus.emitAdminEvent('blocked_ip_updated', { action: 'blocked', record: blockedRow });
+      execResult = `Blocked IP ${ip}`;
+    } else if (actionType === 'unblock_ip') {
+      const ip = String(payload.ipAddress || proposal.target_id || '').trim();
+      if (!ip || !/^[a-fA-F0-9.:]{3,45}$/.test(ip)) throw new Error('Invalid target IP address in proposal.');
+      await admin.from('blocked_ips').update({ is_active: false }).eq('ip_address', ip);
+      clearMemoryBlockedIp(ip);
+      realtimeBus.emitAdminEvent('blocked_ip_updated', { action: 'unblocked', ipAddress: ip });
+      execResult = `Unblocked IP ${ip}`;
+    } else if (actionType === 'update_user_status') {
+      const targetUserId = String(payload.userId || proposal.target_id || '').trim();
+      const status = String(payload.status || '').trim();
+      if (!isValidUuid(targetUserId) || !['approved', 'suspended', 'revoked', 'rejected'].includes(status)) {
+        throw new Error('Invalid target userId or status in proposal.');
+      }
+      if (targetUserId === req.authUser!.id && status !== 'approved') {
+        throw new Error('Administrators cannot suspend or revoke their own account.');
+      }
+      const { data: updatedProf, error: uErr } = await admin
+        .from('profiles')
+        .update({
+          status,
+          approved_at: status === 'approved' ? nowIso : undefined,
+          revoked_at: status === 'suspended' || status === 'revoked' ? nowIso : null,
+        })
+        .eq('id', targetUserId)
+        .select('*')
+        .single();
+      if (uErr) throw new Error(uErr.message);
+      if (status === 'suspended' || status === 'revoked') {
+        await admin.from('user_sessions').update({ is_active: false, revoked_at: nowIso }).eq('user_id', targetUserId).eq('is_active', true);
+      }
+      if (updatedProf) realtimeBus.emitAdminEvent('user_updated', { action: 'status_changed', profile: sanitizeProfileRecord(updatedProf) });
+      execResult = `Updated user ${targetUserId} status to ${status}`;
+    } else if (actionType === 'update_user_role') {
+      const targetUserId = String(payload.userId || proposal.target_id || '').trim();
+      const role = String(payload.role || '').trim();
+      if (!isValidUuid(targetUserId) || !['user', 'admin'].includes(role)) {
+        throw new Error('Invalid target userId or role in proposal.');
+      }
+      if (targetUserId === req.authUser!.id && role !== 'admin') {
+        throw new Error('Administrators cannot demote their own account.');
+      }
+      const { data: updatedProf, error: rErr } = await admin
+        .from('profiles')
+        .update({ role, role_granted_by: req.authUser!.id, role_granted_at: nowIso })
+        .eq('id', targetUserId)
+        .select('*')
+        .single();
+      if (rErr) throw new Error(rErr.message);
+      if (updatedProf) realtimeBus.emitAdminEvent('user_updated', { action: 'role_changed', profile: sanitizeProfileRecord(updatedProf) });
+      execResult = `Updated user ${targetUserId} role to ${role}`;
+    } else if (actionType === 'toggle_lockdown') {
+      const enabled = Boolean(payload.enabled);
+      const reason = String(payload.reason || proposal.purpose || 'Approved AI lockdown proposal').slice(0, 240);
+      const nextState = {
+        emergency_lockdown: enabled,
+        lockdown_reason: enabled ? reason : null,
+        activated_by_email: enabled ? req.authUser!.email : null,
+        activated_at: enabled ? nowIso : null,
+      };
+      setMemoryLockdownState(nextState);
+      realtimeBus.emitAdminEvent('lockdown_updated', nextState);
+      await admin.from('system_security_state').upsert({ id: 1, ...nextState, activated_by: enabled ? req.authUser!.id : null, updated_at: nowIso });
+      execResult = `Emergency lockdown ${enabled ? 'ACTIVATED' : 'LIFTED'}`;
+    } else if (actionType === 'update_firewall_config') {
+      const updated = setMemorySecurityConfig({
+        firewall_enabled: payload.firewall_enabled !== undefined ? Boolean(payload.firewall_enabled) : undefined,
+        ids_enabled: payload.ids_enabled !== undefined ? Boolean(payload.ids_enabled) : undefined,
+      });
+      await admin.from('system_security_state').upsert({
+        id: 1,
+        firewall_enabled: updated.firewall_enabled,
+        ids_enabled: updated.ids_enabled,
+        firewall_rules: updated.firewall_rules,
+        updated_at: nowIso,
+      });
+      realtimeBus.emitAdminEvent('security_config_updated', updated as unknown as Record<string, unknown>);
+      execResult = `Updated gateway config (Firewall=${updated.firewall_enabled}, IDS=${updated.ids_enabled})`;
+    } else if (actionType === 'resolve_ids_alert') {
+      const alertId = String(payload.alertId || proposal.target_id || '').trim();
+      if (!isValidUuid(alertId)) throw new Error('Invalid alertId in proposal.');
+      const { data: resolvedRow, error: aErr } = await admin
+        .from('ids_alerts')
+        .update({ resolved: true, resolved_by: req.authUser!.id, resolved_at: nowIso })
+        .eq('id', alertId)
+        .select('*')
+        .single();
+      if (aErr) throw new Error(aErr.message);
+      if (resolvedRow) realtimeBus.emitAdminEvent('ids_alert_resolved', resolvedRow as Record<string, unknown>);
+      execResult = `Resolved IDS alert ${alertId}`;
+    } else {
+      throw new Error(`Unsupported AI action type: ${actionType}`);
+    }
+
+    const { data: updatedProposal } = await admin
+      .from('ai_action_proposals')
+      .update({
+        status: 'executed',
+        decision_by: req.authUser!.id,
+        decision_at: nowIso,
+        execution_result: execResult,
+      })
+      .eq('id', proposalId)
+      .select('*')
+      .single();
+
+    await admin.from('admin_audit_logs').insert({
+      admin_id: req.authUser!.id,
+      admin_email: req.authUser!.email,
+      action: 'AI_PROPOSAL_APPROVED_EXECUTED',
+      details: `Approved & executed AI proposal (${actionType}): ${execResult}.`,
+    });
+
+    if (updatedProposal) {
+      realtimeBus.emitAdminEvent('ai_proposal_updated', { action: 'executed', proposal: updatedProposal });
+    }
+
+    res.json({ ok: true, executionResult: execResult, proposal: updatedProposal });
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'Proposal execution failed.';
+    await admin
+      .from('ai_action_proposals')
+      .update({
+        status: 'failed',
+        decision_by: req.authUser!.id,
+        decision_at: nowIso,
+        execution_result: errMsg,
+      })
+      .eq('id', proposalId);
+    res.status(400).json({ error: errMsg });
+  }
+});
+
+apiRouter.post('/admin/ai/proposals/:proposalId/reject', requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const admin = getSupabaseAdmin()!;
+  const rawId = req.params.proposalId;
+  const proposalId = (Array.isArray(rawId) ? rawId[0] : rawId || '').trim();
+  if (!isValidUuid(proposalId)) {
+    res.status(400).json({ error: 'Invalid AI proposal identifier format.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const { data: updated, error } = await admin
+    .from('ai_action_proposals')
+    .update({
+      status: 'rejected',
+      decision_by: req.authUser!.id,
+      decision_at: nowIso,
+      execution_result: 'Rejected by administrator.',
+    })
+    .eq('id', proposalId)
+    .eq('status', 'pending')
+    .select('*')
+    .single();
+
+  if (error || !updated) {
+    res.status(404).json({ error: 'Pending AI proposal not found.' });
+    return;
+  }
+
+  await admin.from('admin_audit_logs').insert({
+    admin_id: req.authUser!.id,
+    admin_email: req.authUser!.email,
+    action: 'AI_PROPOSAL_REJECTED',
+    details: `Rejected AI proposal ${proposalId} (${updated.action_type}: ${updated.target_label}).`,
+  });
+
+  realtimeBus.emitAdminEvent('ai_proposal_updated', { action: 'rejected', proposal: updated });
+  res.json({ ok: true, proposal: updated });
 });
 
 // Real-time Server-Sent Events (SSE) stream for Admin Portal live telemetry
@@ -1725,10 +2230,12 @@ apiRouter.get('/admin/overview', requireAdmin, async (_req: AuthenticatedRequest
     loginHistoryRes,
     auditLogsRes,
     securityEventsRes,
+    proposalsRes,
     lockdown,
     secConfig,
     idsAnalysis,
     trafficSummary,
+    recentErrors,
   ] = await Promise.all([
     admin.from('profiles').select('*').order('created_at', { ascending: false }),
     admin.from('access_requests').select('*').order('created_at', { ascending: false }).limit(150),
@@ -1738,10 +2245,12 @@ apiRouter.get('/admin/overview', requireAdmin, async (_req: AuthenticatedRequest
     admin.from('login_history').select('*').order('created_at', { ascending: false }).limit(120),
     admin.from('admin_audit_logs').select('*').order('created_at', { ascending: false }).limit(100),
     admin.from('security_events').select('*').order('created_at', { ascending: false }).limit(120),
+    admin.from('ai_action_proposals').select('*').order('created_at', { ascending: false }).limit(40),
     getSystemLockdownState(),
     getSystemSecurityConfig(),
     analyzeRealIdsTelemetry(24),
     getTrafficSnapshot(120),
+    getRecentSystemErrors(40),
   ]);
 
   if (profilesRes.error) {
@@ -1765,10 +2274,14 @@ apiRouter.get('/admin/overview', requireAdmin, async (_req: AuthenticatedRequest
     loginHistory: loginHistoryRes.data || [],
     auditLogs: auditLogsRes.data || [],
     securityEvents: securityEventsRes.data || [],
+    aiProposals: proposalsRes.error ? [] : proposalsRes.data || [],
     systemLockdown: lockdown,
     systemSecurityConfig: secConfig,
     idsAnalysis,
     trafficSummary,
+    aiProviders: getAiProviderStatuses(),
+    errorSummary: getRecentErrorSummary(),
+    recentErrors,
   });
 });
 
@@ -2184,6 +2697,508 @@ apiRouter.delete('/admin/blocked-ips/:ipAddress', requireAdmin, async (req: Auth
   });
 
   res.json({ ok: true, ipAddress });
+});
+
+// =============================================================================
+// ADMIN USER LIFECYCLE, ROLE GOVERNANCE & ADMIN THEME PERSISTENCE
+// =============================================================================
+apiRouter.post('/admin/preferences/theme', requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const admin = getSupabaseAdmin()!;
+  const adminTheme = req.body?.adminTheme;
+  if (!['light', 'dark', 'system'].includes(adminTheme)) {
+    res.status(400).json({ error: 'Invalid admin theme preference.' });
+    return;
+  }
+  const { error } = await admin
+    .from('user_settings')
+    .upsert({ user_id: req.authUser!.id, admin_theme: adminTheme }, { onConflict: 'user_id' });
+  if (error) {
+    res.json({ ok: true, adminTheme, persistedToDb: false, warning: error.message });
+    return;
+  }
+  res.json({ ok: true, adminTheme, persistedToDb: true });
+});
+
+apiRouter.post('/admin/users/create', requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const admin = getSupabaseAdmin()!;
+  const username = typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase() : '';
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const role = req.body?.role === 'admin' ? 'admin' : 'user';
+  const status = req.body?.status === 'pending' ? 'pending' : 'approved';
+
+  if (!/^[a-z0-9_]{3,24}$/.test(username)) {
+    res.status(400).json({ error: 'Username must be 3-24 lowercase letters, numbers, or underscores.' });
+    return;
+  }
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    res.status(400).json({ error: 'Provide a valid email address.' });
+    return;
+  }
+  if (password.length < 8) {
+    res.status(400).json({ error: 'Temporary password must be at least 8 characters.' });
+    return;
+  }
+
+  const { data: existingEmail } = await admin.from('profiles').select('id').ilike('email', email).maybeSingle();
+  if (existingEmail) {
+    res.status(409).json({ error: `Email ${email} is already registered.` });
+    return;
+  }
+  const { data: existingUsername } = await admin.from('profiles').select('id').ilike('username', username).maybeSingle();
+  if (existingUsername) {
+    res.status(409).json({ error: `Username @${username} is already taken.` });
+    return;
+  }
+
+  const { data: created, error: createErr } = await admin.auth.admin.createUser({
+    email,
+    password,
+    email_confirm: status === 'approved',
+    user_metadata: { username, added_by_admin: req.authUser!.email },
+  });
+
+  if (createErr || !created?.user) {
+    res.status(400).json({ error: createErr?.message || 'Unable to create auth user.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const baseProfile = {
+    id: created.user.id,
+    username,
+    email,
+    role,
+    status,
+    approved_at: status === 'approved' ? nowIso : null,
+    added_by_admin_id: req.authUser!.id,
+    role_granted_by: req.authUser!.id,
+    role_granted_at: nowIso,
+  };
+
+  let profileRes = await admin.from('profiles').upsert(baseProfile, { onConflict: 'id' }).select('*').single();
+  if (profileRes.error && /column|added_by_admin_id|role_granted/i.test(profileRes.error.message)) {
+    profileRes = await admin
+      .from('profiles')
+      .upsert(
+        { id: created.user.id, username, email, role, status, approved_at: status === 'approved' ? nowIso : null },
+        { onConflict: 'id' }
+      )
+      .select('*')
+      .single();
+  }
+
+  if (profileRes.error || !profileRes.data) {
+    res.status(500).json({ error: profileRes.error?.message || 'Failed to save user profile.' });
+    return;
+  }
+
+  await admin.from('user_settings').upsert({ user_id: created.user.id, theme: 'system' }, { onConflict: 'user_id' });
+
+  await admin.from('admin_audit_logs').insert({
+    admin_id: req.authUser!.id,
+    admin_email: req.authUser!.email,
+    action: 'ADMIN_USER_CREATED',
+    target_user_id: created.user.id,
+    target_username: username,
+    details: `Administrator ${req.authUser!.email} provisioned @${username} (${email}) as ${role} (${status}).`,
+  });
+
+  const safeProfile = sanitizeProfileRecord(profileRes.data as Record<string, unknown>);
+  realtimeBus.emitAdminEvent('user_updated', { action: 'created', profile: safeProfile });
+  res.status(201).json({ ok: true, profile: safeProfile });
+});
+
+apiRouter.post('/admin/users/:userId/role', requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const admin = getSupabaseAdmin()!;
+  const rawUserId = req.params.userId;
+  const userId = (Array.isArray(rawUserId) ? rawUserId[0] : rawUserId || '').trim();
+  const role = req.body?.role;
+
+  if (!isValidUuid(userId) || !['user', 'admin'].includes(role)) {
+    res.status(400).json({ error: 'Invalid user ID or target role.' });
+    return;
+  }
+  if (userId === req.authUser!.id && role !== 'admin') {
+    res.status(400).json({ error: 'Administrators cannot demote their own active administrator role.' });
+    return;
+  }
+
+  if (role === 'user') {
+    const { count: adminCount } = await admin
+      .from('profiles')
+      .select('*', { count: 'exact', head: true })
+      .eq('role', 'admin')
+      .eq('status', 'approved')
+      .is('deleted_at', null);
+    if ((adminCount || 0) <= 1) {
+      res.status(400).json({ error: 'Cannot demote the last remaining approved administrator.' });
+      return;
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  let updateRes = await admin
+    .from('profiles')
+    .update({ role, role_granted_by: req.authUser!.id, role_granted_at: nowIso })
+    .eq('id', userId)
+    .select('*')
+    .single();
+  if (updateRes.error && /column|role_granted/i.test(updateRes.error.message)) {
+    updateRes = await admin.from('profiles').update({ role }).eq('id', userId).select('*').single();
+  }
+
+  if (updateRes.error || !updateRes.data) {
+    res.status(404).json({ error: updateRes.error?.message || 'Target user not found.' });
+    return;
+  }
+
+  await admin.from('admin_audit_logs').insert({
+    admin_id: req.authUser!.id,
+    admin_email: req.authUser!.email,
+    action: `USER_ROLE_${String(role).toUpperCase()}`,
+    target_user_id: userId,
+    target_username: updateRes.data.username,
+    details: `Administrator ${req.authUser!.email} changed @${updateRes.data.username} role to ${role}.`,
+  });
+
+  const safeProfile = sanitizeProfileRecord(updateRes.data as Record<string, unknown>);
+  realtimeBus.emitAdminEvent('user_updated', { action: 'role_changed', profile: safeProfile });
+  res.json({ ok: true, profile: safeProfile });
+});
+
+apiRouter.post('/admin/users/:userId/soft-delete', requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const admin = getSupabaseAdmin()!;
+  const rawUserId = req.params.userId;
+  const userId = (Array.isArray(rawUserId) ? rawUserId[0] : rawUserId || '').trim();
+
+  if (!isValidUuid(userId)) {
+    res.status(400).json({ error: 'Invalid user ID format.' });
+    return;
+  }
+  if (userId === req.authUser!.id) {
+    res.status(400).json({ error: 'Administrators cannot deactivate their own active account.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  await admin.from('user_sessions').update({ is_active: false, revoked_at: nowIso }).eq('user_id', userId).eq('is_active', true);
+
+  let updateRes = await admin
+    .from('profiles')
+    .update({ deleted_at: nowIso, deleted_by: req.authUser!.id, status: 'revoked', revoked_at: nowIso })
+    .eq('id', userId)
+    .select('*')
+    .single();
+  if (updateRes.error && /column|deleted_at|deleted_by/i.test(updateRes.error.message)) {
+    updateRes = await admin
+      .from('profiles')
+      .update({ status: 'revoked', revoked_at: nowIso })
+      .eq('id', userId)
+      .select('*')
+      .single();
+  }
+
+  if (updateRes.error || !updateRes.data) {
+    res.status(404).json({ error: updateRes.error?.message || 'User not found.' });
+    return;
+  }
+
+  await admin.from('admin_audit_logs').insert({
+    admin_id: req.authUser!.id,
+    admin_email: req.authUser!.email,
+    action: 'USER_SOFT_DELETED',
+    target_user_id: userId,
+    target_username: updateRes.data.username,
+    details: `Administrator ${req.authUser!.email} soft-deleted/deactivated @${updateRes.data.username}.`,
+  });
+
+  const safeProfile = sanitizeProfileRecord(updateRes.data as Record<string, unknown>);
+  realtimeBus.emitAdminEvent('user_updated', { action: 'soft_deleted', profile: safeProfile });
+  res.json({ ok: true, profile: safeProfile });
+});
+
+apiRouter.post('/admin/users/:userId/restore', requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const admin = getSupabaseAdmin()!;
+  const rawUserId = req.params.userId;
+  const userId = (Array.isArray(rawUserId) ? rawUserId[0] : rawUserId || '').trim();
+  if (!isValidUuid(userId)) {
+    res.status(400).json({ error: 'Invalid user ID format.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  let updateRes = await admin
+    .from('profiles')
+    .update({ deleted_at: null, deleted_by: null, status: 'approved', approved_at: nowIso, revoked_at: null })
+    .eq('id', userId)
+    .select('*')
+    .single();
+  if (updateRes.error && /column|deleted_at|deleted_by/i.test(updateRes.error.message)) {
+    updateRes = await admin
+      .from('profiles')
+      .update({ status: 'approved', approved_at: nowIso, revoked_at: null })
+      .eq('id', userId)
+      .select('*')
+      .single();
+  }
+
+  if (updateRes.error || !updateRes.data) {
+    res.status(404).json({ error: updateRes.error?.message || 'User not found.' });
+    return;
+  }
+
+  await admin.from('admin_audit_logs').insert({
+    admin_id: req.authUser!.id,
+    admin_email: req.authUser!.email,
+    action: 'USER_RESTORED',
+    target_user_id: userId,
+    target_username: updateRes.data.username,
+    details: `Administrator ${req.authUser!.email} restored @${updateRes.data.username} to approved status.`,
+  });
+
+  const safeProfile = sanitizeProfileRecord(updateRes.data as Record<string, unknown>);
+  realtimeBus.emitAdminEvent('user_updated', { action: 'restored', profile: safeProfile });
+  res.json({ ok: true, profile: safeProfile });
+});
+
+apiRouter.delete('/admin/users/:userId', requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const admin = getSupabaseAdmin()!;
+  const rawUserId = req.params.userId;
+  const userId = (Array.isArray(rawUserId) ? rawUserId[0] : rawUserId || '').trim();
+  const confirmed = Boolean(req.body?.confirmed || req.query.confirmed === 'true');
+
+  if (!isValidUuid(userId)) {
+    res.status(400).json({ error: 'Invalid user ID format.' });
+    return;
+  }
+  if (!confirmed) {
+    res.status(400).json({ error: 'Explicit confirmation is required before permanently deleting a user account.' });
+    return;
+  }
+  if (userId === req.authUser!.id) {
+    res.status(400).json({ error: 'Administrators cannot permanently delete their own active account.' });
+    return;
+  }
+
+  const { data: targetProfile } = await admin.from('profiles').select('id, username, email').eq('id', userId).maybeSingle();
+
+  // Remove any owner album objects in Storage (metadata/paths only, never inspected)
+  try {
+    const { data: storedFiles } = await admin.storage.from('user-albums').list(userId, { limit: 1000 });
+    if (storedFiles && storedFiles.length > 0) {
+      await admin.storage
+        .from('user-albums')
+        .remove(storedFiles.map((f) => `${userId}/${f.name}`));
+    }
+  } catch {
+    // Non-blocking storage cleanup
+  }
+
+  const { error: authDelErr } = await admin.auth.admin.deleteUser(userId);
+  if (authDelErr && !/not found/i.test(authDelErr.message)) {
+    res.status(500).json({ error: authDelErr.message });
+    return;
+  }
+  await admin.from('profiles').delete().eq('id', userId);
+
+  await admin.from('admin_audit_logs').insert({
+    admin_id: req.authUser!.id,
+    admin_email: req.authUser!.email,
+    action: 'USER_PERMANENTLY_DELETED',
+    target_user_id: userId,
+    target_username: targetProfile?.username || null,
+    details: `Administrator ${req.authUser!.email} permanently deleted account ${targetProfile?.email || userId}.`,
+  });
+
+  realtimeBus.emitAdminEvent('user_updated', { action: 'deleted', userId });
+  res.json({ ok: true, userId });
+});
+
+// =============================================================================
+// STRICT OWNER-ONLY PRIVATE PHOTO ALBUM ENDPOINTS (ZERO ADMIN VISIBILITY)
+// =============================================================================
+apiRouter.get('/album', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const admin = getSupabaseAdmin()!;
+  const ownerId = req.authUser!.id;
+
+  const { data: photos, error } = await admin
+    .from('album_photos')
+    .select('id, user_id, storage_path, file_name, caption, mime_type, size_bytes, width, height, created_at, updated_at')
+    .eq('user_id', ownerId)
+    .is('deleted_at', null)
+    .order('created_at', { ascending: false })
+    .limit(200);
+
+  if (error) {
+    res.status(500).json({
+      error: /relation|album_photos/i.test(error.message)
+        ? 'Run migration 007_full_production_upgrade.sql in Supabase to enable your private Photo Album.'
+        : error.message,
+    });
+    return;
+  }
+
+  const enriched = await Promise.all(
+    (photos || []).map(async (photo) => {
+      const { data: signed } = await admin.storage
+        .from('user-albums')
+        .createSignedUrl(photo.storage_path, 300);
+      return {
+        ...photo,
+        signed_url: signed?.signedUrl || null,
+      };
+    })
+  );
+
+  res.json({ photos: enriched });
+});
+
+apiRouter.post('/album/upload', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const admin = getSupabaseAdmin()!;
+  const ownerId = req.authUser!.id;
+
+  const rawFileName = typeof req.body?.fileName === 'string' ? req.body.fileName.trim() : 'photo';
+  const safeFileName = rawFileName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'photo';
+  const caption = typeof req.body?.caption === 'string' ? req.body.caption.trim().slice(0, 240) : null;
+  const declaredMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType : undefined;
+  const dataBase64 = typeof req.body?.dataBase64 === 'string' ? req.body.dataBase64 : '';
+  const width = Number.isFinite(Number(req.body?.width)) ? Math.max(1, Math.min(20000, Math.round(Number(req.body.width)))) : null;
+  const height = Number.isFinite(Number(req.body?.height)) ? Math.max(1, Math.min(20000, Math.round(Number(req.body.height)))) : null;
+
+  let verified;
+  try {
+    verified = validateAlbumUploadBase64({ dataBase64, declaredMime });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid photo upload.' });
+    return;
+  }
+
+  const storagePath = `${ownerId}/${crypto.randomUUID()}.${verified.extension}`;
+
+  // Ensure private bucket exists on first upload if storage admin permits
+  const { error: uploadErr } = await admin.storage
+    .from('user-albums')
+    .upload(storagePath, verified.buffer, {
+      contentType: verified.detectedMime,
+      upsert: false,
+    });
+
+  if (uploadErr) {
+    void recordSystemError({
+      source: 'storage',
+      severity: 'error',
+      endpoint: '/api/album/upload',
+      message: uploadErr.message,
+    });
+    res.status(500).json({
+      error: /not found|bucket/i.test(uploadErr.message)
+        ? 'Private storage bucket "user-albums" is not provisioned yet. Run migration 007_full_production_upgrade.sql in Supabase.'
+        : uploadErr.message,
+    });
+    return;
+  }
+
+  const { data: inserted, error: insertErr } = await admin
+    .from('album_photos')
+    .insert({
+      user_id: ownerId,
+      storage_path: storagePath,
+      file_name: safeFileName,
+      caption: caption || null,
+      mime_type: verified.detectedMime,
+      size_bytes: verified.sizeBytes,
+      width,
+      height,
+    })
+    .select('id, user_id, storage_path, file_name, caption, mime_type, size_bytes, width, height, created_at, updated_at')
+    .single();
+
+  if (insertErr || !inserted) {
+    await admin.storage.from('user-albums').remove([storagePath]).catch(() => null);
+    res.status(500).json({ error: insertErr?.message || 'Failed to save photo metadata.' });
+    return;
+  }
+
+  const { data: signed } = await admin.storage.from('user-albums').createSignedUrl(storagePath, 300);
+
+  res.status(201).json({
+    ok: true,
+    photo: {
+      ...inserted,
+      signed_url: signed?.signedUrl || null,
+    },
+  });
+});
+
+apiRouter.get('/album/:photoId/download', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const admin = getSupabaseAdmin()!;
+  const rawPhotoId = req.params.photoId;
+  const photoId = (Array.isArray(rawPhotoId) ? rawPhotoId[0] : rawPhotoId || '').trim();
+  if (!isValidUuid(photoId)) {
+    res.status(400).json({ error: 'Invalid photo identifier format.' });
+    return;
+  }
+
+  const { data: photo, error } = await admin
+    .from('album_photos')
+    .select('id, user_id, storage_path, file_name')
+    .eq('id', photoId)
+    .eq('user_id', req.authUser!.id)
+    .is('deleted_at', null)
+    .maybeSingle();
+
+  if (error || !photo) {
+    res.status(404).json({ error: 'Photo not found or access denied.' });
+    return;
+  }
+
+  const { data: signed, error: signErr } = await admin.storage
+    .from('user-albums')
+    .createSignedUrl(photo.storage_path, 120, { download: photo.file_name });
+
+  if (signErr || !signed?.signedUrl) {
+    res.status(500).json({ error: signErr?.message || 'Unable to generate owner download link.' });
+    return;
+  }
+
+  res.json({ ok: true, downloadUrl: signed.signedUrl, fileName: photo.file_name });
+});
+
+apiRouter.delete('/album/:photoId', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const admin = getSupabaseAdmin()!;
+  const rawPhotoId = req.params.photoId;
+  const photoId = (Array.isArray(rawPhotoId) ? rawPhotoId[0] : rawPhotoId || '').trim();
+  if (!isValidUuid(photoId)) {
+    res.status(400).json({ error: 'Invalid photo identifier format.' });
+    return;
+  }
+
+  const { data: photo, error: fetchErr } = await admin
+    .from('album_photos')
+    .select('id, storage_path')
+    .eq('id', photoId)
+    .eq('user_id', req.authUser!.id)
+    .maybeSingle();
+
+  if (fetchErr || !photo) {
+    res.status(404).json({ error: 'Photo not found or access denied.' });
+    return;
+  }
+
+  await admin.storage.from('user-albums').remove([photo.storage_path]).catch(() => null);
+  const { error: delErr } = await admin
+    .from('album_photos')
+    .delete()
+    .eq('id', photoId)
+    .eq('user_id', req.authUser!.id);
+
+  if (delErr) {
+    res.status(500).json({ error: delErr.message });
+    return;
+  }
+
+  res.json({ ok: true, deletedId: photoId });
 });
 
 apiRouter.use((_req, res) => {

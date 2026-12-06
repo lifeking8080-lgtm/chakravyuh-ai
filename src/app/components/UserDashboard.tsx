@@ -17,12 +17,14 @@ import {
   Server,
   LayoutDashboard,
   Bell,
+  Image as ImageIcon,
 } from 'lucide-react';
 import { supabase, apiRequest } from '@/lib/supabase';
 import { evaluateDeterministicRisk, parseDeviceInfo } from '@/lib/securityEngine';
 import { exportSecurityReportCsv, exportSecurityReportPdf } from '@/lib/reportExport';
 import { SecurityLayers } from './SecurityLayers';
 import { DataVault } from './DataVault';
+import { PhotoAlbum } from './PhotoAlbum';
 import { SecurityAssistant } from './SecurityAssistant';
 import { AccountSettings } from './AccountSettings';
 import { AppLockModal } from './AppLockModal';
@@ -50,7 +52,7 @@ interface UserDashboardProps {
   onSignOut: () => Promise<void>;
 }
 
-type UserTab = 'dashboard' | 'vault' | 'security' | 'notifications' | 'settings';
+type UserTab = 'dashboard' | 'vault' | 'album' | 'security' | 'notifications' | 'settings';
 type SecuritySubTab = 'assistant' | 'layers';
 
 function explainUserAlertSimple(alertType: string): string {
@@ -468,6 +470,7 @@ export function UserDashboard({
             [
               { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
               { id: 'vault', label: 'My Digital Vault', icon: KeyRound },
+              { id: 'album', label: 'Album', icon: ImageIcon },
               { id: 'security', label: 'Security', icon: Shield },
               { id: 'notifications', label: 'Notifications', icon: Bell, badge: notificationCount },
               { id: 'settings', label: 'Settings', icon: Settings },
@@ -1062,6 +1065,9 @@ export function UserDashboard({
             )}
           </div>
         )}
+
+        {/* PRIVATE PHOTO ALBUM */}
+        {activeTab === 'album' && <PhotoAlbum username={profile.username} />}
 
         {/* 5. SETTINGS */}
         {activeTab === 'settings' && (
