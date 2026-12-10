@@ -94,4 +94,71 @@ async function authenticate(
     if (profile.status === 'suspended' || profile.status === 'revoked') {
       raiseAlert({
         userId: profile.id,
-        alertType:
+        alertType: 'IDS_SUSPENDED_ACCOUNT_ACCESS_ATTEMPT',
+        severity: 'high',
+        sourceIp: extractClientIp(req),
+        description: `${String(profile.status).toUpperCase()} account @${profile.username} attempted authenticated API access to ${safeUrl(req.originalUrl)}.`,
+        actionTaken: 'Blocked with HTTP 403 and logged to real-time IDS',
+        metadata: { endpoint: req.originalUrl, status: profile.status },
+      });
+    }
+    res.status(403).json({
+      error: `Account status is '${profile.status}'. Administrator approval is required.`,
+      status: profile.status,
+    });
+    return null;
+  }
+
+  return profile as AuthenticatedProfile;
+}
+
+function sendServerError(res: Response, err: unknown): void {
+  console.error('[auth] Unexpected middleware error:', err);
+  if (!res.headersSent) {
+    res.status(500).json({ error: 'Internal authentication error.' });
+  }
+}
+
+export async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  let profile: AuthenticatedProfile | null;
+  try {
+    profile = await authenticate(req, res);
+  } catch (err) {
+    sendServerError(res, err);
+    return;
+  }
+
+  if (!profile) return; // response already sent
+
+  req.authUser = profile;
+  next();
+}
+
+export async function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  let profile: AuthenticatedProfile | null;
+  try {
+    profile = await authenticate(req, res);
+  } catch (err) {
+    sendServerError(res, err);
+    return;
+  }
+
+  if (!profile) return; // response already sent
+
+  if (profile.role !== 'admin') {
+    raiseAlert({
+      userId: profile.id,
+      alertType: 'IDS_UNAUTHORIZED_ADMIN_ACCESS',
+      severity: 'high',
+      sourceIp: extractClientIp(req),
+      description: `Non-admin user @${profile.username} attempted to invoke privileged admin endpoint ${safeUrl(req.originalUrl)}.`,
+      actionTaken: 'Blocked with HTTP 403 and logged to real-time IDS',
+      metadata: { endpoint: req.originalUrl, role: profile.role },
+    });
+    res.status(403).json({ error: 'Forbidden: Approved administrator privileges required.' });
+    return;
+  }
+
+  req.authUser = profile;
+  next();
+}
