@@ -1,4 +1,5 @@
-import { Router } from 'express';
+import { isIP } from 'node:net';
+import { Router, type Request, type Response, type NextFunction } from 'express';
 import {
   getSupabaseAdmin,
   createEphemeralAuthClient,
@@ -63,9 +64,32 @@ import {
 
 export const apiRouter = Router();
 
+// Express 4 ignores rejected promises from async handlers. Wrap every handler
+// registered through get/post/put/patch/delete so errors reach the error handler
+// at the bottom of this file instead of hanging the request.
+type AnyHandler = (req: Request, res: Response, next: NextFunction) => unknown;
+function wrapAsync(fn: AnyHandler): AnyHandler {
+  return (req, res, next) => {
+    try {
+      Promise.resolve(fn(req, res, next)).catch(next);
+    } catch (err) {
+      next(err);
+    }
+  };
+}
+for (const verb of ['get', 'post', 'put', 'patch', 'delete'] as const) {
+  const original = (apiRouter[verb] as (...args: unknown[]) => unknown).bind(apiRouter);
+  (apiRouter as unknown as Record<string, unknown>)[verb] = (path: unknown, ...handlers: unknown[]) =>
+    original(path, ...handlers.map((h) => (typeof h === 'function' ? wrapAsync(h as AnyHandler) : h)));
+}
+
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function isValidUuid(value: unknown): value is string {
   return typeof value === 'string' && UUID_REGEX.test(value.trim());
+}
+
+function isValidIpAddress(value: unknown): value is string {
+  return typeof value === 'string' && isIP(value.trim()) !== 0;
 }
 
 interface LockoutTracker {
@@ -85,8 +109,8 @@ function checkLoginLockout(key: string): { locked: boolean; retryAfterSeconds: n
       retryAfterSeconds: Math.ceil((entry.lockedUntil - now) / 1000),
     };
   }
-  if (now - entry.firstFailureAt > 15 * 60_000) {
-    loginLockouts.delete(key);
+  if (entry.lockedUntil > 0 || now - entry.firstFailureAt > 15 * 60_000) {
+    loginLockouts.delete(key); // lock expired or window passed: start fresh
   }
   return { locked: false, retryAfterSeconds: 0 };
 }
@@ -143,6 +167,17 @@ function checkRecoveryCooldown(key: string, cooldownSeconds = 60): {
 function setRecoveryCooldown(key: string, cooldownSeconds = 60) {
   recoveryCooldowns.set(key, Date.now() + cooldownSeconds * 1000);
 }
+
+// Periodic cleanup so the in-memory maps can't grow without bound.
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, e] of loginLockouts) {
+    if (e.lockedUntil <= now && now - e.firstFailureAt > 15 * 60_000) loginLockouts.delete(k);
+  }
+  for (const [k, ts] of recoveryCooldowns) {
+    if (ts <= now) recoveryCooldowns.delete(k);
+  }
+}, 60_000).unref?.();
 
 function sanitizeProfileRecord<T extends Record<string, unknown>>(profile: T): Omit<
   T,
@@ -392,8 +427,8 @@ apiRouter.post('/auth/register', async (req, res) => {
     return;
   }
 
-  if (password.length < 8) {
-    res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+  if (password.length < 8 || password.length > 128) {
+    res.status(400).json({ error: 'Password must be 8–128 characters long.' });
     return;
   }
 
@@ -702,7 +737,7 @@ apiRouter.post('/auth/login', async (req, res) => {
 
   res.json({
     ok: true,
-    profile,
+    profile: sanitizeProfileRecord(profile),
     session: {
       access_token: signInData.session.access_token,
       refresh_token: signInData.session.refresh_token,
@@ -741,19 +776,25 @@ apiRouter.post('/auth/password-recovery', async (req, res) => {
   }
 
   const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
-  const corsOrigin = (process.env.CORS_ORIGIN || '').split(',')[0]?.trim() || '';
+  const allowedOrigins = (process.env.CORS_ORIGIN || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
   const requestedRedirect = typeof req.body?.redirectTo === 'string' ? req.body.redirectTo.trim() : '';
-  let safeRedirectTo = originHeader || corsOrigin || undefined;
+  let requestedOrigin = '';
   if (requestedRedirect) {
     try {
       const parsed = new URL(requestedRedirect);
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-        safeRedirectTo = parsed.origin;
-      }
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') requestedOrigin = parsed.origin;
     } catch {
       // Ignore malformed redirect
     }
   }
+  // With CORS_ORIGIN set, only those origins are accepted; without it, behaviour is as before.
+  const pickOrigin = (o: string) =>
+    o && (allowedOrigins.length === 0 || allowedOrigins.includes(o)) ? o : '';
+  const safeRedirectTo: string | undefined =
+    pickOrigin(requestedOrigin) || pickOrigin(originHeader) || allowedOrigins[0] || undefined;
 
   setRecoveryCooldown(`email:${email}`, 60);
   setRecoveryCooldown(`ip:${sourceIp}`, 20);
@@ -1130,10 +1171,19 @@ apiRouter.post('/auth/verify-recovery-code', requireAuth, async (req: Authentica
   }
 
   clearLoginLockout(lockoutKey);
-  await admin
+
+  // Conditional update: if two requests present the same one-time code at once,
+  // only the first one finds the old hash still in place and succeeds.
+  const { data: consumed } = await admin
     .from('profiles')
     .update({ recovery_code_hash: check.updatedHashJoined })
-    .eq('id', userId);
+    .eq('id', userId)
+    .eq('recovery_code_hash', profile.recovery_code_hash)
+    .select('id');
+  if (!consumed || consumed.length === 0) {
+    res.status(409).json({ error: 'This recovery code was just used. Try another one.' });
+    return;
+  }
 
   const remainingCodes = check.updatedHashJoined.split(':').filter((p) => p && p !== 'USED').length;
   const stepUpToken = issueStepUpGrant(userId, 'recovery_code');
@@ -1256,6 +1306,12 @@ apiRouter.post('/webauthn/register/verify', requireAuth, async (req: Authenticat
     stepUpToken?: string;
   };
 
+  // Validate fields first so a malformed request doesn't burn the one-time step-up token.
+  if (!challengeId || !credentialId || !clientDataJSON || !authenticatorData || !publicKeySpki) {
+    res.status(400).json({ error: 'Missing required WebAuthn registration attestation fields.' });
+    return;
+  }
+
   if (req.authUser!.role === 'admin') {
     const { count } = await admin
       .from('webauthn_credentials')
@@ -1268,11 +1324,6 @@ apiRouter.post('/webauthn/register/verify', requireAuth, async (req: Authenticat
       });
       return;
     }
-  }
-
-  if (!challengeId || !credentialId || !clientDataJSON || !authenticatorData || !publicKeySpki) {
-    res.status(400).json({ error: 'Missing required WebAuthn registration attestation fields.' });
-    return;
   }
 
   try {
@@ -1677,7 +1728,7 @@ apiRouter.post('/security/analyze-risk', requireAuth, async (req: AuthenticatedR
 
 apiRouter.post('/ai/assistant', requireAuth, async (req: AuthenticatedRequest, res) => {
   const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
-  const history = Array.isArray(req.body?.history) ? (req.body.history as AssistantMessage[]) : [];
+  const history = Array.isArray(req.body?.history) ? (req.body.history as AssistantMessage[]).slice(-12) : [];
   const language = typeof req.body?.language === 'string' ? req.body.language : 'en-US';
 
   if (!question) {
@@ -1703,7 +1754,7 @@ apiRouter.post('/ai/assistant', requireAuth, async (req: AuthenticatedRequest, r
 // =============================================================================
 apiRouter.post('/admin/ai-assistant', requireAdmin, async (req: AuthenticatedRequest, res) => {
   const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
-  const history = Array.isArray(req.body?.history) ? (req.body.history as AssistantMessage[]) : [];
+  const history = Array.isArray(req.body?.history) ? (req.body.history as AssistantMessage[]).slice(-12) : [];
 
   if (!question) {
     res.status(400).json({ error: 'Question is required.' });
@@ -1858,7 +1909,7 @@ apiRouter.post('/admin/ai/proposals/:proposalId/approve', requireAdmin, async (r
     if (actionType === 'block_ip') {
       const ip = String(payload.ipAddress || proposal.target_id || '').trim();
       const reason = String(payload.reason || proposal.purpose || 'Approved AI containment proposal').slice(0, 240);
-      if (!ip || !/^[a-fA-F0-9.:]{3,45}$/.test(ip)) throw new Error('Invalid target IP address in proposal.');
+      if (!isValidIpAddress(ip)) throw new Error('Invalid target IP address in proposal.');
       const { data: blockedRow, error: bErr } = await admin
         .from('blocked_ips')
         .upsert({ ip_address: ip, reason, blocked_by: req.authUser!.email, is_active: true }, { onConflict: 'ip_address' })
@@ -1869,7 +1920,7 @@ apiRouter.post('/admin/ai/proposals/:proposalId/approve', requireAdmin, async (r
       execResult = `Blocked IP ${ip}`;
     } else if (actionType === 'unblock_ip') {
       const ip = String(payload.ipAddress || proposal.target_id || '').trim();
-      if (!ip || !/^[a-fA-F0-9.:]{3,45}$/.test(ip)) throw new Error('Invalid target IP address in proposal.');
+      if (!isValidIpAddress(ip)) throw new Error('Invalid target IP address in proposal.');
       await admin.from('blocked_ips').update({ is_active: false }).eq('ip_address', ip);
       clearMemoryBlockedIp(ip);
       realtimeBus.emitAdminEvent('blocked_ip_updated', { action: 'unblocked', ipAddress: ip });
@@ -2079,7 +2130,7 @@ apiRouter.get('/admin/events/stream', requireAdmin, async (req: AuthenticatedReq
 });
 
 apiRouter.get('/admin/ids/analysis', requireAdmin, async (req: AuthenticatedRequest, res) => {
-  const windowHours = Number(req.query.windowHours) || 24;
+  const windowHours = Math.min(168, Math.max(1, Number(req.query.windowHours) || 24));
   try {
     const snapshot = await analyzeRealIdsTelemetry(windowHours);
     res.json(snapshot);
@@ -2089,7 +2140,7 @@ apiRouter.get('/admin/ids/analysis', requireAdmin, async (req: AuthenticatedRequ
 });
 
 apiRouter.post('/admin/ids/analyze', requireAdmin, async (req: AuthenticatedRequest, res) => {
-  const windowHours = Number(req.body?.windowHours) || 24;
+  const windowHours = Math.min(168, Math.max(1, Number(req.body?.windowHours) || 24));
   try {
     const analysis = await computeAdminIdsIntelligenceAnalysis(req.authUser!.email, windowHours);
     res.json(analysis);
@@ -2099,7 +2150,7 @@ apiRouter.post('/admin/ids/analyze', requireAdmin, async (req: AuthenticatedRequ
 });
 
 apiRouter.get('/admin/traffic', requireAdmin, async (req: AuthenticatedRequest, res) => {
-  const limit = Number(req.query.limit) || 120;
+  const limit = Math.min(500, Math.max(10, Number(req.query.limit) || 120));
   try {
     const snapshot = await getTrafficSnapshot(limit);
     res.json(snapshot);
@@ -2312,8 +2363,9 @@ apiRouter.post('/admin/lockdown', requireAdmin, async (req: AuthenticatedRequest
   setMemoryLockdownState(nextState);
   realtimeBus.emitAdminEvent('lockdown_updated', nextState);
 
+  let persistedToDb = true;
   try {
-    await admin.from('system_security_state').upsert({
+    const { error: persistErr } = await admin.from('system_security_state').upsert({
       id: 1,
       emergency_lockdown: enabled,
       lockdown_reason: nextState.lockdown_reason,
@@ -2322,8 +2374,9 @@ apiRouter.post('/admin/lockdown', requireAdmin, async (req: AuthenticatedRequest
       activated_at: nextState.activated_at,
       updated_at: nowIso,
     });
+    if (persistErr) persistedToDb = false;
   } catch {
-    // Non-blocking if migration 005 has not been applied yet
+    persistedToDb = false;
   }
 
   if (enabled) {
@@ -2365,7 +2418,7 @@ apiRouter.post('/admin/lockdown', requireAdmin, async (req: AuthenticatedRequest
     .single();
   if (secRow) realtimeBus.emitAdminEvent('security_event', secRow as Record<string, unknown>);
 
-  res.json({ ok: true, systemLockdown: nextState });
+  res.json({ ok: true, systemLockdown: nextState, persistedToDb });
 });
 
 apiRouter.post('/admin/users/:userId/status', requireAdmin, async (req: AuthenticatedRequest, res) => {
@@ -2575,9 +2628,12 @@ apiRouter.post('/admin/ids-alerts/:alertId/resolve', requireAdmin, async (req: A
 apiRouter.post('/admin/blocked-ips', requireAdmin, async (req: AuthenticatedRequest, res) => {
   const admin = getSupabaseAdmin()!;
   const ipAddress = typeof req.body?.ipAddress === 'string' ? req.body.ipAddress.trim() : '';
-  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : 'Manually blocked by administrator';
+  const reason =
+    typeof req.body?.reason === 'string' && req.body.reason.trim()
+      ? req.body.reason.trim().slice(0, 240)
+      : 'Manually blocked by administrator';
 
-  if (!ipAddress || !/^[a-fA-F0-9.:]{3,45}$/.test(ipAddress)) {
+  if (!isValidIpAddress(ipAddress)) {
     res.status(400).json({ error: 'Provide a valid IPv4 or IPv6 address.' });
     return;
   }
@@ -2622,7 +2678,7 @@ apiRouter.post('/admin/blocked-ips/unblock', requireAdmin, async (req: Authentic
   const admin = getSupabaseAdmin()!;
   const ipAddress = typeof req.body?.ipAddress === 'string' ? req.body.ipAddress.trim() : '';
 
-  if (!ipAddress || !/^[a-fA-F0-9.:]{3,45}$/.test(ipAddress)) {
+  if (!isValidIpAddress(ipAddress)) {
     res.status(400).json({ error: 'Provide a valid IPv4 or IPv6 address to unblock.' });
     return;
   }
@@ -2666,7 +2722,7 @@ apiRouter.delete('/admin/blocked-ips/:ipAddress', requireAdmin, async (req: Auth
     return;
   }
 
-  if (!ipAddress || !/^[a-fA-F0-9.:]{3,45}$/.test(ipAddress)) {
+  if (!isValidIpAddress(ipAddress)) {
     res.status(400).json({ error: 'Provide a valid IPv4 or IPv6 address to unblock.' });
     return;
   }
@@ -3203,4 +3259,12 @@ apiRouter.delete('/album/:photoId', requireAuth, async (req: AuthenticatedReques
 
 apiRouter.use((_req, res) => {
   res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+// Central error handler: log the real error, send the client a generic one.
+apiRouter.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+  console.error(`[api] Unhandled error on ${req.method} ${req.originalUrl}:`, err);
+  if (!res.headersSent) {
+    res.status(500).json({ error: 'Internal server error.' });
+  }
 });
